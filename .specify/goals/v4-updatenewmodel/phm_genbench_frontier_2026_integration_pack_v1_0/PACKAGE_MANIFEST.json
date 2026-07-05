@@ -1,0 +1,269 @@
+{
+  "package": "phm_genbench_frontier_2026_integration_pack_v1_0",
+  "version": "1.0.0",
+  "target": "PHMbench/PHM-Vibench Feature_factory-update",
+  "method_count": 10,
+  "goal_count": 13,
+  "files": [
+    {
+      "path": "AGENT_START.md",
+      "sha256": "e3b7c5b08fa85965177e3165179053343907d812bc9541ac9157ee4f062b917a",
+      "size": 1176
+    },
+    {
+      "path": "INSTALL.md",
+      "sha256": "3d57592f9cb5b8ae2d5c621f146d3767102ac9b62ff4ba5fe0bd7e1d7217694e",
+      "size": 1126
+    },
+    {
+      "path": "README.md",
+      "sha256": "e183a7207c7a4eab8c0a6efa0cc47711239fb8544ca53c68af4f46fa6ec2d10a",
+      "size": 1608
+    },
+    {
+      "path": "REFERENCES.md",
+      "sha256": "c8aa04783535f4222899af90139a464cac28b3c69c587835bf768927608937d5",
+      "size": 1576
+    },
+    {
+      "path": "RUN_ORDER.md",
+      "sha256": "b253ec0be97c3756d1b77417a752da93abbbd80c717ab582b83af0164c5b4e24",
+      "size": 1088
+    },
+    {
+      "path": "install_into_vibench.py",
+      "sha256": "ffe4d12dbc0cc76839db415e6e11d0dbd13923612a1cb007e54be6c1b19d5864",
+      "size": 3328
+    },
+    {
+      "path": "payload/.specify/goals/v3/phm_genbench_frontier_2026/14_reviewer.md",
+      "sha256": "d12b014754c5e6d7d8e78ec8329f9605c1ac940496626cfbd0a6e8af898d7492",
+      "size": 895
+    },
+    {
+      "path": "payload/.specify/goals/v3/phm_genbench_frontier_2026/GEN26-000-FRONTIER-METHOD-CARDS.md",
+      "sha256": "7103e4e5ea57a4c66860f3ce71459bdcd8b19a5850529c9715c3ef5e6d438965",
+      "size": 1660
+    },
+    {
+      "path": "payload/.specify/goals/v3/phm_genbench_frontier_2026/GEN26-001-FRONTIER-METHOD-REGISTRY.md",
+      "sha256": "451eed177ea14c059309078783116b2d2e1d45a4f6a1e62dea0ca2fdd7a04e6b",
+      "size": 1726
+    },
+    {
+      "path": "payload/.specify/goals/v3/phm_genbench_frontier_2026/GEN26-002-ONE-STEP-MAP-INTERFACE.md",
+      "sha256": "dea1c55c1a572f25d21ece2307497d7f0630e9f09a72617c0578a76dae10673e",
+      "size": 1737
+    },
+    {
+      "path": "payload/.specify/goals/v3/phm_genbench_frontier_2026/GEN26-003-OT-NFM-MINIMAL-PILOT.md",
+      "sha256": "7cd6fa3135e5827c0ccb1ecdd94d2094af4711a2b6f2f32e20fc92562a214540",
+      "size": 2041
+    },
+    {
+      "path": "payload/.specify/goals/v3/phm_genbench_frontier_2026/GEN26-004-TRANSITION-CUMULATIVE-FLOW-PILOT.md",
+      "sha256": "241dca387ffbf8aa2dfa4e0711642eed71794efc879a47f72b75d019e62b93e7",
+      "size": 2030
+    },
+    {
+      "path": "payload/.specify/goals/v3/phm_genbench_frontier_2026/GEN26-005-EULER-MEAN-FLOW-PILOT.md",
+      "sha256": "713da5b53346f5c71337ea1d12ae4050c643e71ff2c1942feb16e72c796693f7",
+      "size": 1948
+    },
+    {
+      "path": "payload/.specify/goals/v3/phm_genbench_frontier_2026/GEN26-006-WFLOW-DRIFTING-TOY.md",
+      "sha256": "5721ab696d866a98f1b56670e439b7661fd29e9dfc180958f0f907aae0460cd9",
+      "size": 1729
+    },
+    {
+      "path": "payload/.specify/goals/v3/phm_genbench_frontier_2026/GEN26-007-EQUIVARIANT-LATENT-FLOW.md",
+      "sha256": "16c5939076ac47b93abd246267628452d20a4ac9f4a286eba6fcc8bd0c7b9760",
+      "size": 1749
+    },
+    {
+      "path": "payload/.specify/goals/v3/phm_genbench_frontier_2026/GEN26-008-DIMTS-SSM-BACKBONE.md",
+      "sha256": "3624a051cf83e02ffc43c5b4d9b69ac51259a1824934dc36d62393ca78d14953",
+      "size": 1679
+    },
+    {
+      "path": "payload/.specify/goals/v3/phm_genbench_frontier_2026/GEN26-009-COGENCAST-PHYSICAL-FIELD-CARDS.md",
+      "sha256": "5b5b912cf2c40df3af26ec2e8c1fb511235ff47dbbe37cd990b281fdb41c5c9c",
+      "size": 1354
+    },
+    {
+      "path": "payload/.specify/goals/v3/phm_genbench_frontier_2026/GEN26-010-FRONTIER-PROMOTION-GATE.md",
+      "sha256": "f3ab58266a23ecce67733e35223849e3fcc3b9d10132e4f9c594cd4318565f6c",
+      "size": 1697
+    },
+    {
+      "path": "payload/.specify/goals/v3/phm_genbench_frontier_2026/GEN26-011-STAGE-AWARE-PILOT-RUNNER.md",
+      "sha256": "3858b1b1a87a5af378c50dae6d0a61f138247877c1a005778fad9f23fefaa318",
+      "size": 1949
+    },
+    {
+      "path": "payload/.specify/goals/v3/phm_genbench_frontier_2026/GEN26-012-FRONTIER-E2E-DUMMY-PILOT.md",
+      "sha256": "3682819ed0984d077bce3223c2b40dfdc8501db63573021f58f85c93686d094a",
+      "size": 2778
+    },
+    {
+      "path": "payload/.specify/goals/v3/phm_genbench_frontier_2026/GOAL_REGISTRY.yaml",
+      "sha256": "539e6e93dc27030ac52bf36ec5e84a1a26955b3b0db8859a05791e7a299cb8a2",
+      "size": 1868
+    },
+    {
+      "path": "payload/.specify/goals/v3/phm_genbench_frontier_2026/README.md",
+      "sha256": "16405fdac0721db262817f138a9eaae3815f67dc7b1533a480f5c47ad65aae39",
+      "size": 293
+    },
+    {
+      "path": "payload/configs/paper/phm_generative/frontier_2026_pilot_matrix.template.yaml",
+      "sha256": "c1056190483926563491c10b3eb4ba8bd3400a86d543ffaa04a1ebdf392a2f85",
+      "size": 1162
+    },
+    {
+      "path": "payload/configs/registry/generative_frontier_methods.yaml",
+      "sha256": "5c864118f2e769d192547a8e66080a3aca92eaabfcdee7028e527205a0b179a3",
+      "size": 6164
+    },
+    {
+      "path": "payload/docs/schemas/generative_frontier_method.schema.json",
+      "sha256": "58f81e200e0ed5963edc7434ee7c7a1bf9b473fed8370677bdcf921221513e16",
+      "size": 1182
+    },
+    {
+      "path": "payload/projects/phm_generative/frontier_2026/CLAIM_POLICY.md",
+      "sha256": "b136a45ccec5d130f25d09fcc7d96fc188f8d58d1ae3f88174f3b9a4b086d3ba",
+      "size": 781
+    },
+    {
+      "path": "payload/projects/phm_generative/frontier_2026/METHOD_MAP.md",
+      "sha256": "310534072964ec16ffb012d41eafd43c086ca664c6b6fc56efa657eecd50f5fa",
+      "size": 1450
+    },
+    {
+      "path": "payload/projects/phm_generative/frontier_2026/README.md",
+      "sha256": "10cc312e06d14d04d37b2ffb0c95584b68142d1f9d10744a3bf657d0eecf4faf",
+      "size": 228
+    },
+    {
+      "path": "payload/projects/phm_generative/frontier_2026/loss_cards/cogencast.md",
+      "sha256": "040675989d23b2cedadd1e2e8e7faed6cf9458c0b59476407f7f79b173308809",
+      "size": 435
+    },
+    {
+      "path": "payload/projects/phm_generative/frontier_2026/loss_cards/cumulative_flow_maps.md",
+      "sha256": "69829f515ed639b34416e11487bd3c817aa6a867b9416b2f29faf44d684cfe65",
+      "size": 431
+    },
+    {
+      "path": "payload/projects/phm_generative/frontier_2026/loss_cards/dim_ts.md",
+      "sha256": "3be14aad83b05896630d1c80e9c9a99e2a33f1c7d1f1a916ad8630018f1bb235",
+      "size": 426
+    },
+    {
+      "path": "payload/projects/phm_generative/frontier_2026/loss_cards/drifting_models.md",
+      "sha256": "d04aafb1140aeedd38d657dcdaf18f8fc6cee66f806d19c7224a4ee83e237ee2",
+      "size": 457
+    },
+    {
+      "path": "payload/projects/phm_generative/frontier_2026/loss_cards/equivariant_latent_flow.md",
+      "sha256": "6086bdbc0fbb7748cfbec2ab4c075c8322ec18dadab7bcdbd13030ff66fae879",
+      "size": 468
+    },
+    {
+      "path": "payload/projects/phm_generative/frontier_2026/loss_cards/euler_mean_flow.md",
+      "sha256": "66726e60107c0cd2a71833bf8523ee5da0612c73046470953f61fbc4fccedb14",
+      "size": 441
+    },
+    {
+      "path": "payload/projects/phm_generative/frontier_2026/loss_cards/ot_nfm.md",
+      "sha256": "2771fb3c50193a65ce46977b28a05e5f2679e2b0f1d9570d91b70444e034d771",
+      "size": 425
+    },
+    {
+      "path": "payload/projects/phm_generative/frontier_2026/loss_cards/physical_field_one_step_fm.md",
+      "sha256": "55ad215219e424f42caf272e00ba82a8f3612a96fcd6abecacdeec4a125e505e",
+      "size": 483
+    },
+    {
+      "path": "payload/projects/phm_generative/frontier_2026/loss_cards/transition_flow_matching.md",
+      "sha256": "1ec41f39ba9f629c308503497b738a1d7913f91636f82bbee8de418655709e84",
+      "size": 429
+    },
+    {
+      "path": "payload/projects/phm_generative/frontier_2026/loss_cards/w_flow.md",
+      "sha256": "0dfd14b8e2d487f9d68b635738994800e567197080be3a791b8d22f206c3edc3",
+      "size": 441
+    },
+    {
+      "path": "payload/projects/phm_generative/frontier_2026/method_cards/cogencast.md",
+      "sha256": "de398f1cdf972d940d01045da08fc48359e1855b7a1704c55e4d13777042d4b8",
+      "size": 661
+    },
+    {
+      "path": "payload/projects/phm_generative/frontier_2026/method_cards/cumulative_flow_maps.md",
+      "sha256": "6f45f990c06c34aea74a8ba9813bfcd14008f1673fae38a18730bc7c8f182f43",
+      "size": 680
+    },
+    {
+      "path": "payload/projects/phm_generative/frontier_2026/method_cards/dim_ts.md",
+      "sha256": "e9e0adfab5e3c144d7138bef29e1f9fa42cc1562a0962fa5b6236dd43e389d09",
+      "size": 657
+    },
+    {
+      "path": "payload/projects/phm_generative/frontier_2026/method_cards/drifting_models.md",
+      "sha256": "f8cf986a02d4353eca10df8c564ae321b5104af6863b251d846bf1520289d9c9",
+      "size": 741
+    },
+    {
+      "path": "payload/projects/phm_generative/frontier_2026/method_cards/equivariant_latent_flow.md",
+      "sha256": "7cf2c9a9f9509cfc751ae9e2ea66e4733e6dee1090ffecf24d6a191d24ee9888",
+      "size": 703
+    },
+    {
+      "path": "payload/projects/phm_generative/frontier_2026/method_cards/euler_mean_flow.md",
+      "sha256": "47f990250cb6eaa4affec2a720268bfdbe685582bfdb706a09a8cdadee3fedc7",
+      "size": 640
+    },
+    {
+      "path": "payload/projects/phm_generative/frontier_2026/method_cards/ot_nfm.md",
+      "sha256": "df877f334d5f86fa8429c49e1e5e0c42971ec0bb44ed7bd8940c51606cd5d986",
+      "size": 630
+    },
+    {
+      "path": "payload/projects/phm_generative/frontier_2026/method_cards/physical_field_one_step_fm.md",
+      "sha256": "2bdf62a81e91083808abdf242ba1b85feaa24fcf6da9acc3cf001e205b14d3c6",
+      "size": 708
+    },
+    {
+      "path": "payload/projects/phm_generative/frontier_2026/method_cards/transition_flow_matching.md",
+      "sha256": "446f29c4e11a828a2d313b16a96d4ac132753688dc928ee5a41aef6949969dee",
+      "size": 653
+    },
+    {
+      "path": "payload/projects/phm_generative/frontier_2026/method_cards/w_flow.md",
+      "sha256": "977e62044652a0c26f90c678989eb95d80ef75e5dffea9e1dd14afa75e74be45",
+      "size": 725
+    },
+    {
+      "path": "payload/scripts/validate_frontier_2026_pack.py",
+      "sha256": "dc04adc99762fb880dc23541e66c9d598092f867108598e651cbdbdc5842fd36",
+      "size": 1144
+    },
+    {
+      "path": "payload/templates/generative_frontier/loss_card.md",
+      "sha256": "7c1bda9106284ebfdca33b2b7e149c764e2daa16a172d98a2e446497385a46c6",
+      "size": 148
+    },
+    {
+      "path": "payload/templates/generative_frontier/method_card.md",
+      "sha256": "d31f1df219697c706b99ef3d4cf27a27348d5ab6ad6288b9c65436236005550f",
+      "size": 244
+    },
+    {
+      "path": "validate_package.py",
+      "sha256": "26bc2db6251d027f35384dfbf13ad7bf1311ba1851238e139df39a3e76e8e6f9",
+      "size": 1328
+    }
+  ]
+}

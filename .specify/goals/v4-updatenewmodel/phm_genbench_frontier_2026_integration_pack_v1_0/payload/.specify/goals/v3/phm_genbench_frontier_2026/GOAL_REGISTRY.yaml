@@ -1,0 +1,70 @@
+version: 1
+queue: phm_genbench_frontier_2026
+maintained_entrypoint: "python main.py --config <yaml> [--override key=value ...]"
+claim_default: exploratory
+
+phases:
+  - id: A_contracts
+    goals: [GEN26-000, GEN26-001, GEN26-002]
+  - id: B_runtime_pilots
+    goals: [GEN26-003, GEN26-004, GEN26-005]
+  - id: C_research_pilots
+    goals: [GEN26-006, GEN26-007, GEN26-008]
+  - id: D_governance
+    goals: [GEN26-009, GEN26-010, GEN26-011]
+  - id: E_final_smoke
+    goals: [GEN26-012]
+
+goals:
+  GEN26-000:
+    file: GEN26-000-FRONTIER-METHOD-CARDS.md
+    priority: P0
+    depends_on: []
+  GEN26-001:
+    file: GEN26-001-FRONTIER-METHOD-REGISTRY.md
+    priority: P0
+    depends_on: [GEN26-000]
+  GEN26-002:
+    file: GEN26-002-ONE-STEP-MAP-INTERFACE.md
+    priority: P0
+    depends_on: [GEN26-001]
+  GEN26-003:
+    file: GEN26-003-OT-NFM-MINIMAL-PILOT.md
+    priority: P1
+    depends_on: [GEN26-002]
+  GEN26-004:
+    file: GEN26-004-TRANSITION-CUMULATIVE-FLOW-PILOT.md
+    priority: P1
+    depends_on: [GEN26-002]
+  GEN26-005:
+    file: GEN26-005-EULER-MEAN-FLOW-PILOT.md
+    priority: P1
+    depends_on: [GEN26-002]
+  GEN26-006:
+    file: GEN26-006-WFLOW-DRIFTING-TOY.md
+    priority: P2
+    depends_on: [GEN26-001]
+  GEN26-007:
+    file: GEN26-007-EQUIVARIANT-LATENT-FLOW.md
+    priority: P2
+    depends_on: [GEN26-001]
+  GEN26-008:
+    file: GEN26-008-DIMTS-SSM-BACKBONE.md
+    priority: P2
+    depends_on: [GEN26-001]
+  GEN26-009:
+    file: GEN26-009-COGENCAST-PHYSICAL-FIELD-CARDS.md
+    priority: P2
+    depends_on: [GEN26-000]
+  GEN26-010:
+    file: GEN26-010-FRONTIER-PROMOTION-GATE.md
+    priority: P1
+    depends_on: [GEN26-003, GEN26-004, GEN26-005]
+  GEN26-011:
+    file: GEN26-011-STAGE-AWARE-PILOT-RUNNER.md
+    priority: P1
+    depends_on: [GEN26-010]
+  GEN26-012:
+    file: GEN26-012-FRONTIER-E2E-DUMMY-PILOT.md
+    priority: P1
+    depends_on: [GEN26-011]

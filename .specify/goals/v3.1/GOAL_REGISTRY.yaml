@@ -1,0 +1,185 @@
+
+
+# Bug Fix 10-Hour Sprint Goal Registry
+# Version: 1.0
+# Created: 2026-06-25
+
+registry:
+  name: "Bug Fix 10-Hour Sprint"
+  version: "1.0"
+  description: "系统化修复66个已识别Bug，重点解决12个P0级别Critical问题"
+
+goals:
+  # Phase 1: P0 Critical (4h)
+  - id: "BUGFIX-P0-001"
+    name: "剪枝回调修复"
+    file: "GOAL-BUGFIX-10H-COMPLETE.md"
+    phase: 1
+    priority: "P0"
+    estimated_hours: 0.5
+    dependencies: []
+
+  - id: "BUGFIX-P0-002"
+    name: "GroupedIdBatchSampler修复"
+    file: "GOAL-BUGFIX-10H-COMPLETE.md"
+    phase: 1
+    priority: "P0"
+    estimated_hours: 0.5
+    dependencies: []
+
+  - id: "BUGFIX-P0-003"
+    name: "L2正则化计算错误"
+    file: "GOAL-BUGFIX-10H-COMPLETE.md"
+    phase: 1
+    priority: "P0"
+    estimated_hours: 0.75
+    dependencies: []
+
+  - id: "BUGFIX-P0-004"
+    name: "InfoNCE Loss epsilon保护"
+    file: "GOAL-BUGFIX-10H-COMPLETE.md"
+    phase: 1
+    priority: "P0"
+    estimated_hours: 0.75
+    dependencies: []
+
+  - id: "BUGFIX-P0-005"
+    name: "数据泄漏修复"
+    file: "GOAL-BUGFIX-10H-COMPLETE.md"
+    phase: 1
+    priority: "P0"
+    estimated_hours: 1.5
+    dependencies: []
+
+  - id: "BUGFIX-P0-006"
+    name: "设备不一致修复"
+    file: "GOAL-BUGFIX-10H-COMPLETE.md"
+    phase: 1
+    priority: "P0"
+    estimated_hours: 0.5
+    dependencies: []
+
+  # Phase 2: P1 High Priority (2h)
+  - id: "BUGFIX-P1-001"
+    name: "多GPU检测修复"
+    file: "GOAL-BUGFIX-10H-COMPLETE.md"
+    phase: 2
+    priority: "P1"
+    estimated_hours: 0.5
+    dependencies: []
+
+  - id: "BUGFIX-P1-002"
+    name: "检查点配置完善"
+    file: "GOAL-BUGFIX-10H-COMPLETE.md"
+    phase: 2
+    priority: "P1"
+    estimated_hours: 0.5
+    dependencies: []
+
+  - id: "BUGFIX-P1-003"
+    name: "GradCAM钩子管理"
+    file: "GOAL-BUGFIX-10H-COMPLETE.md"
+    phase: 2
+    priority: "P1"
+    estimated_hours: 0.75
+    dependencies: []
+
+  - id: "BUGFIX-P1-004"
+    name: "跨域评估修复"
+    file: "GOAL-BUGFIX-10H-COMPLETE.md"
+    phase: 2
+    priority: "P1"
+    estimated_hours: 1.0
+    dependencies: []
+
+  # Phase 3: 资源管理 (2h)
+  - id: "BUGFIX-P2-001"
+    name: "Pipeline清理统一"
+    file: "GOAL-BUGFIX-10H-COMPLETE.md"
+    phase: 3
+    priority: "P1"
+    estimated_hours: 0.75
+    dependencies: []
+
+  - id: "BUGFIX-P2-002"
+    name: "Config类型转换修复"
+    file: "GOAL-BUGFIX-10H-COMPLETE.md"
+    phase: 3
+    priority: "P2"
+    estimated_hours: 1.0
+    dependencies: []
+
+  - id: "BUGFIX-P2-003"
+    name: "HDF5资源管理"
+    file: "GOAL-BUGFIX-10H-COMPLETE.md"
+    phase: 3
+    priority: "P2"
+    estimated_hours: 0.5
+    dependencies: []
+
+  # Phase 4: 测试验证 (2h)
+  - id: "BUGFIX-TEST-001"
+    name: "单元测试编写"
+    file: "GOAL-BUGFIX-10H-COMPLETE.md"
+    phase: 4
+    priority: "P1"
+    estimated_hours: 1.5
+    dependencies: ["BUGFIX-P0-*", "BUGFIX-P1-*"]
+
+  - id: "BUGFIX-TEST-002"
+    name: "集成测试"
+    file: "GOAL-BUGFIX-10H-COMPLETE.md"
+    phase: 4
+    priority: "P1"
+    estimated_hours: 0.5
+    dependencies: ["BUGFIX-TEST-001"]
+
+phases:
+  - id: 1
+    name: "P0 Critical Bug修复"
+    duration_hours: 4
+    goals: ["BUGFIX-P0-*"]
+    acceptance_criteria:
+      - 所有P0 Bug修复完成
+      - 烟雾测试通过
+
+  - id: 2
+    name: "P1 High Priority修复"
+    duration_hours: 2
+    goals: ["BUGFIX-P1-*"]
+    acceptance_criteria:
+      - 至少80% P1 Bug修复
+      - 多GPU测试通过
+
+  - id: 3
+    name: "资源管理"
+    duration_hours: 2
+    goals: ["BUGFIX-P2-*"]
+    acceptance_criteria:
+      - Pipeline清理完成
+      - Config解析修复
+
+  - id: 4
+    name: "测试验证"
+    duration_hours: 2
+    goals: ["BUGFIX-TEST-*"]
+    acceptance_criteria:
+      - 单元测试通过
+      - 回归测试通过
+
+validation:
+  smoke_test: "python main.py --config configs/demo/00_smoke/dummy_dg.yaml --override trainer.num_epochs=1"
+  unit_tests: "python -m pytest test/ -v"
+  config_validate: "python -m scripts.validate_configs"
+
+completion_criteria:
+  must:
+    - "所有12个P0 Bug修复完成"
+    - "烟雾测试通过"
+    - "不引入新的P0/P1 Bug"
+  should:
+    - "至少14个P1 Bug修复 (80%)"
+    - "单元测试覆盖率 > 70%"
+  may:
+    - "至少11个P2 Bug修复 (50%)"
+    - "文档更新完整"
