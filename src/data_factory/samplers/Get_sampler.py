@@ -79,6 +79,7 @@ def _get_standard_sampler(args_data, dataset, mode, task_name):
             batch_size=args_data.batch_size,
             shuffle=True,
             drop_last=False,
+            seed=getattr(args_data, "train_sampler_seed", None),
         )
     if mode in {"val", "test"}:
         return _evaluation_sampler(args_data, dataset)

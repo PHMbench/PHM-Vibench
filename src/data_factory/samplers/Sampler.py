@@ -13,7 +13,8 @@ class Same_system_Sampler(Sampler):
                   batch_size: int,
                     shuffle: bool = True,
                       drop_last: bool = False,
-                        system_metadata_key: str = 'Dataset_id'):
+                        system_metadata_key: str = 'Dataset_id',
+                        seed: int | None = None):
         """
         Batch sampler，确保每个批次中的所有样本都来自同一个 system_id。
         system_id 是从 dataset.metadata[file_id][system_metadata_key] 获取的。
@@ -26,6 +27,7 @@ class Same_system_Sampler(Sampler):
                              并且（可选地）打乱生成的批次本身的顺序。
             drop_last (bool): 如果为 True，则对于每个系统，如果其最后一个批次小于 batch_size，则丢弃它。
             system_metadata_key (str): 用于从 dataset.metadata 中查找系统ID的键。
+            seed (int, optional): 使用独立采样随机流；不设置时保留全局随机流。
         """
         if not isinstance(dataset, IdIncludedDataset):
             raise ValueError("dataset 必须是 IdIncludedDataset 的实例。")
@@ -33,6 +35,8 @@ class Same_system_Sampler(Sampler):
             raise ValueError("batch_size 必须是正整数。")
         if not hasattr(dataset, 'metadata') or dataset.metadata is None:
             raise ValueError("dataset 必须具有 'metadata' 属性。")
+        if seed is not None and (isinstance(seed, bool) or not isinstance(seed, int)):
+            raise TypeError("sampler seed must be an integer or None")
 
 
         self.dataset = dataset
@@ -40,6 +44,7 @@ class Same_system_Sampler(Sampler):
         self.shuffle = shuffle
         self.drop_last = drop_last
         self.system_metadata_key = system_metadata_key
+        self._rng = random if seed is None else random.Random(seed)
 
         # 1. 按 system_id 对全局索引进行分组
         self.indices_per_system = {}
@@ -79,7 +84,7 @@ class Same_system_Sampler(Sampler):
         
         systems_to_process = list(self.system_id_list)
         if self.shuffle:
-            random.shuffle(systems_to_process) # 打乱系统ID的处理顺序
+            self._rng.shuffle(systems_to_process) # 打乱系统ID的处理顺序
 
         for system_id in systems_to_process:
             system_specific_global_indices = list(self.indices_per_system[system_id])
@@ -87,7 +92,7 @@ class Same_system_Sampler(Sampler):
                 continue
 
             if self.shuffle:
-                random.shuffle(system_specific_global_indices) # 打乱当前系统内的样本顺序
+                self._rng.shuffle(system_specific_global_indices) # 打乱当前系统内的样本顺序
             
             for i in range(0, len(system_specific_global_indices), self.batch_size):
                 batch_indices = system_specific_global_indices[i : i + self.batch_size]
@@ -100,7 +105,7 @@ class Same_system_Sampler(Sampler):
         # (可选) 如果需要，可以对所有生成的批次本身再进行一次全局打乱。
         # 这会使得来自不同系统ID的批次序列完全随机，而不仅仅是系统ID处理顺序随机。
         if self.shuffle and len(all_batches_for_epoch) > 1 :
-            random.shuffle(all_batches_for_epoch)
+            self._rng.shuffle(all_batches_for_epoch)
             
         return iter(all_batches_for_epoch)
 

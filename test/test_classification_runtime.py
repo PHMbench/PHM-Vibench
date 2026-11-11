@@ -3,6 +3,7 @@ from __future__ import annotations
 from argparse import Namespace
 import importlib
 from pathlib import Path
+import random
 from types import SimpleNamespace
 
 import numpy as np
@@ -348,6 +349,79 @@ def test_evaluation_sampler_keeps_a_short_final_batch() -> None:
     assert len(clustered) == 1
     assert len(sampler) == 1
     assert list(sampler) == [[0]]
+
+
+def test_opt_in_sampler_seed_is_independent_of_global_random_state() -> None:
+    raw = np.arange(800, dtype=np.float32).reshape(400, 2)
+    metadata = {1: {"Label": 0, "Dataset_id": 7}}
+    args_task = SimpleNamespace(type="DG")
+    args_data = _window_args(num_window=80, batch_size=7, train_sampler_seed=42)
+    dataset = Default_dataset({1: raw}, metadata, args_data, args_task, "train")
+    clustered = IdIncludedDataset({1: dataset}, metadata)
+    a = Get_sampler(args_task, args_data, clustered, mode="train")
+    b = Get_sampler(args_task, args_data, clustered, mode="train")
+
+    for _ in range(5):
+        random.random()
+        order_a = list(a)
+        for _ in range(37):
+            random.random()
+        assert order_a == list(b)
+
+
+def test_sampler_without_seed_keeps_global_random_behavior() -> None:
+    raw = np.arange(800, dtype=np.float32).reshape(400, 2)
+    metadata = {1: {"Label": 0, "Dataset_id": 7}}
+    args_task = SimpleNamespace(type="DG")
+    args_data = _window_args(num_window=80, batch_size=7)
+    dataset = Default_dataset({1: raw}, metadata, args_data, args_task, "train")
+    clustered = IdIncludedDataset({1: dataset}, metadata)
+    sampler = Get_sampler(args_task, args_data, clustered, mode="train")
+    random.seed(23)
+    first = list(sampler)
+    random.seed(23)
+    assert list(sampler) == first
+    args_data.train_sampler_seed = True
+    with pytest.raises(TypeError, match="sampler seed"):
+        Get_sampler(args_task, args_data, clustered, mode="train")
+
+
+@pytest.mark.parametrize("reset, expected", [(False, [7]), (True, [7, 7])])
+def test_opt_in_fit_seed_reset_occurs_after_stack_is_built(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reset: bool, expected: list[int]
+) -> None:
+    args = _args(tmp_path)
+    config = args.compiled_run_spec.runtime_config()
+    config["environment"]["reset_rng_before_fit"] = reset
+    args.compiled_run_spec = CompiledRunSpec.compile(
+        ResolvedConfig(requested="seed", path=tmp_path / "seed.yaml", data=config,
+                       pipeline="Pipeline_01_Fault_Diagnosis", overrides={})
+    )
+    events = []
+
+    class DataFactory:
+        def get_metadata(self):
+            return {}
+
+        def get_dataloader(self, split):
+            return split
+
+    class Trainer:
+        def fit(self, *args):
+            events.append("fit")
+            raise RuntimeError("stop after fit entry")
+
+    monkeypatch.setattr(classification, "seed_everything", lambda seed: events.append(seed))
+    monkeypatch.setattr(classification, "init_lab", lambda *a: None)
+    monkeypatch.setattr(classification, "close_lab", lambda: None)
+    monkeypatch.setattr(classification, "build_data", lambda *a: DataFactory())
+    monkeypatch.setattr(classification, "build_model", lambda *a, **kw: events.append("model"))
+    monkeypatch.setattr(classification, "build_task", lambda **kw: object())
+    monkeypatch.setattr(classification, "build_trainer", lambda *a: Trainer())
+    with pytest.raises(RuntimeError, match="stop after fit entry"):
+        classification.run_classification_pipeline(args)
+    assert [event for event in events if isinstance(event, int)] == expected
+    assert events == ([7, "model", 7, "fit"] if reset else [7, "model", "fit"])
 
 
 def test_short_signal_fails_with_actionable_message() -> None:

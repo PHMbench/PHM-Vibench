@@ -80,7 +80,8 @@ Same_system_Sampler(
     batch_size: int,
     shuffle: bool = True,
     drop_last: bool = False,
-    system_metadata_key: str = 'Dataset_id'
+    system_metadata_key: str = 'Dataset_id',
+    seed: int | None = None
 )
 ```
 
@@ -88,6 +89,10 @@ Same_system_Sampler(
 - Groups samples by `system_metadata_key`
 - Creates batches containing samples from only one system
 - Shuffles systems and samples within systems when `shuffle=True`
+- An optional integer `data.train_sampler_seed` supplies a private random stream
+  for the standard training sampler. It is independent of model construction and
+  other global Python RNG use, and advances between epochs. Omit it to preserve
+  the original global random stream. Validation/test order is unchanged.
 
 ---
 

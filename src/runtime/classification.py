@@ -323,6 +323,10 @@ def run_classification_pipeline(
             f"got {type(base_seed).__name__}"
         )
 
+    reset_rng_before_fit = getattr(args_environment, "reset_rng_before_fit", False)
+    if not isinstance(reset_rng_before_fit, bool):
+        raise TypeError("environment.reset_rng_before_fit must be a boolean")
+
     if not hasattr(args_trainer, "test_after_fit"):
         raise ValueError(
             "trainer.test_after_fit is required for classification Pipelines"
@@ -419,6 +423,8 @@ def run_classification_pipeline(
 
             hooks.after_stack_built(context)
 
+            if reset_rng_before_fit:
+                seed_everything(current_seed)
             print("[INFO] 开始训练...")
             context.trainer.fit(
                 context.task,
