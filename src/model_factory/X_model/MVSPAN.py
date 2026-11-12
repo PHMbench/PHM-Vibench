@@ -1,10 +1,13 @@
-"""MV-SPAN v5 package: named descriptors, feature gates and one width scale.
+"""MV-SPAN package: named descriptors, feature gates and one width scale.
 
 Install in the existing PHMFactory X_model directory. The shared signal maps
 remain in TSPN_tf_operators.py and TSPN_fusion.py; no data loader or trainer is
 implemented here. `forward` returns ordinary classification logits.
 
-This is a new model, not a checkpoint-compatible replacement for TSPN_fusion.
+Supports both the historical v5 unstructured dense gate (`gate_arch='dense'`,
+`descriptor_norm='view'`, default for checkpoint compatibility) and the v6
+coordinate-aligned cross-view residual gate (`gate_arch='aligned'`,
+`descriptor_norm='stat'`), as well as explicit `active_views` subsets.
 """
 from __future__ import annotations
 
@@ -25,24 +28,49 @@ TF_ROWS = {"stft_short": 65, "morlet": 4, "stft_long": 65,
            "mexican_hat": 4, "stockwell": 5, "chirplet_up": 4}
 
 
-def expected_feature_dims(channels: int, mode: str = "fine", bins: int = 16) -> OrderedDict:
-    """Dimensions for the supplied, explicit seven-view transform configuration."""
+def expected_layout_specs(
+    channels: int,
+    mode: str = "fine",
+    bins: int = 16,
+    active_views: Sequence[str] | None = None,
+) -> OrderedDict[str, tuple[tuple[int, int, int, int], ...]]:
+    """Return 4D sub-block layouts (C, R, S, M) in exact flatten order."""
     if channels < 1 or bins < 1 or mode not in {"fine", "coarse"}:
         raise ValueError("Require positive channels/bins and fine or coarse readout.")
+    selected = tuple(VIEW_NAMES if active_views is None else active_views)
+    if not selected or len(set(selected)) != len(selected) or any(v not in VIEW_NAMES for v in selected):
+        raise ValueError(f"active_views must be a nonempty unique subset of {VIEW_NAMES}.")
+    selected = tuple(v for v in VIEW_NAMES if v in selected)
+    layouts: dict[str, tuple[tuple[int, int, int, int], ...]] = {}
     if mode == "fine":
-        segments = bins + 1  # one global interval, followed by ordered local bins
-        result = OrderedDict((name, channels * segments * 10) for name in VIEW_NAMES[:3])
-        # Two carrier envelopes: ten segment statistics plus nine global extras.
-        result["envelope"] = channels * (2 * segments * 10 + 2 * 9)
+        segments = bins + 1
+        for name in VIEW_NAMES[:3]:
+            layouts[name] = ((channels, 1, segments, 10),)
+        layouts["envelope"] = ((channels, 2, segments, 10), (channels, 2, 1, 9))
         for name, rows in TF_ROWS.items():
-            result[name] = channels * rows * segments * 4
+            layouts[name] = ((channels, rows, segments, 4),)
     else:
-        result = OrderedDict((name, channels * 3) for name in VIEW_NAMES[:3])
-        result["envelope"] = channels * 20
+        for name in VIEW_NAMES[:3]:
+            layouts[name] = ((channels, 1, 1, 3),)
+        layouts["envelope"] = ((channels, 2, 1, 10),)
         for name, rows in TF_ROWS.items():
             groups = 8 if name.startswith("stft_") else rows
-            result[name] = channels * groups * 4 * 2
-    return OrderedDict((name, result[name]) for name in VIEW_NAMES)
+            layouts[name] = ((channels, groups, 4, 2),)
+    return OrderedDict((name, layouts[name]) for name in selected)
+
+
+def expected_feature_dims(
+    channels: int,
+    mode: str = "fine",
+    bins: int = 16,
+    active_views: Sequence[str] | None = None,
+) -> OrderedDict[str, int]:
+    """Dimensions for the supplied transform configuration."""
+    layouts = expected_layout_specs(channels, mode, bins, active_views=active_views)
+    return OrderedDict(
+        (name, sum(c * r * s * m for c, r, s, m in blocks))
+        for name, blocks in layouts.items()
+    )
 
 
 def _entropy(power: Tensor, eps: float) -> Tensor:
@@ -141,8 +169,11 @@ class BoundedWaveFilter(nn.Module):
         self.register_buffer("bounds", bounds)
         self.coordinates = nn.Parameter(torch.logit((initial - bounds[:, 0]) / (bounds[:, 1] - bounds[:, 0])))
 
+    def effective_parameters(self) -> Tensor:
+        return self.bounds[:, 0] + self.coordinates.sigmoid() * (self.bounds[:, 1] - self.bounds[:, 0])
+
     def forward(self, x: Tensor) -> Tensor:
-        effective = self.bounds[:, 0] + self.coordinates.sigmoid() * (self.bounds[:, 1] - self.bounds[:, 0])
+        effective = self.effective_parameters()
         frequency = torch.fft.rfftfreq(x.shape[-1], device=x.device, dtype=x.dtype)
         mask = torch.exp(-((frequency - effective[0]) / (2 * effective[1])).square())
         return torch.fft.irfft(torch.fft.rfft(x, dim=-1, norm="ortho") * mask,
@@ -162,34 +193,44 @@ ENVELOPE_EXTRAS = (
 )
 
 
-def descriptor_names(channels: int, mode: str = "fine", bins: int = 16) -> OrderedDict:
+def descriptor_names(
+    channels: int,
+    mode: str = "fine",
+    bins: int = 16,
+    active_views: Sequence[str] | None = None,
+) -> OrderedDict:
     """Names in the exact flatten order, including the envelope's appended extras.
 
     A name indexes an analysis coordinate, not a calibrated fault frequency or
     a causal factor. Generate on demand; names are not checkpoint tensors.
     """
-    dims = expected_feature_dims(channels, mode, bins)
+    dims = expected_feature_dims(channels, mode, bins, active_views=active_views)
     segments = ("global", *(f"local_{i:02d}" for i in range(bins)))
     names = OrderedDict()
     for view in VIEW_NAMES[:3]:
+        if view not in dims:
+            continue
         if mode == "fine":
             names[view] = tuple(f"{view}/channel_{c}/{seg}/{stat}"
                                 for c in range(channels) for seg in segments for stat in WAVEFORM_STATS)
         else:
             names[view] = tuple(f"{view}/channel_{c}/global/{stat}"
                                 for c in range(channels) for stat in ("rms", "std", "absolute_mean"))
-    if mode == "fine":
-        local = tuple(f"envelope/channel_{c}/carrier_{k}/{seg}/{stat}"
-                      for c in range(channels) for k in range(2)
-                      for seg in segments for stat in WAVEFORM_STATS)
-        extras = tuple(f"envelope/channel_{c}/carrier_{k}/global/{stat}"
-                       for c in range(channels) for k in range(2) for stat in ENVELOPE_EXTRAS)
-        names["envelope"] = local + extras
-    else:
-        names["envelope"] = tuple(f"envelope/channel_{c}/carrier_{k}/global/{stat}"
-                                  for c in range(channels) for k in range(2)
-                                  for stat in ("log_mean_envelope", *ENVELOPE_EXTRAS))
+    if "envelope" in dims:
+        if mode == "fine":
+            local = tuple(f"envelope/channel_{c}/carrier_{k}/{seg}/{stat}"
+                          for c in range(channels) for k in range(2)
+                          for seg in segments for stat in WAVEFORM_STATS)
+            extras = tuple(f"envelope/channel_{c}/carrier_{k}/global/{stat}"
+                           for c in range(channels) for k in range(2) for stat in ENVELOPE_EXTRAS)
+            names["envelope"] = local + extras
+        else:
+            names["envelope"] = tuple(f"envelope/channel_{c}/carrier_{k}/global/{stat}"
+                                      for c in range(channels) for k in range(2)
+                                      for stat in ("log_mean_envelope", *ENVELOPE_EXTRAS))
     for view, rows in TF_ROWS.items():
+        if view not in dims:
+            continue
         if mode == "fine":
             names[view] = tuple(f"{view}/channel_{c}/row_{r}/{seg}/{stat}"
                                 for c in range(channels) for r in range(rows)
@@ -199,7 +240,7 @@ def descriptor_names(channels: int, mode: str = "fine", bins: int = 16) -> Order
             names[view] = tuple(f"{view}/channel_{c}/row_group_{r}/local_{t:02d}/{stat}"
                                 for c in range(channels) for r in range(groups)
                                 for t in range(4) for stat in ("mean_log_power", "std_log_power"))
-    names = OrderedDict((view, names[view]) for view in VIEW_NAMES)
+    names = OrderedDict((view, names[view]) for view in dims)
     if any(len(names[view]) != d for view, d in dims.items()):
         raise RuntimeError("Descriptor naming and readout dimensions disagree.")
     return names
@@ -216,23 +257,305 @@ def scaled_widths(width_base: int = 16, width_scale: int = 2) -> dict:
             "gate_hidden": (2 * e, e), "fusion_hidden": (4 * e, 2 * e)}
 
 
+class StatBlockNormalizer(nn.Module):
+    """Affine-free per-statistic LayerNorm across (channel, row, segment) positions.
+
+    Prevents heterogeneous physical units (e.g. negative log-power vs [0,1]
+    entropy) from shifting zero-energy baselines away from zero or crushing
+    low-variance statistic families. Contains zero learnable parameters and
+    zero target-fitted running buffers.
+    """
+    def __init__(self, sub_shapes: Sequence[tuple[int, int, int, int]], eps: float = 1e-5):
+        super().__init__()
+        self.sub_shapes = tuple(tuple(int(v) for v in s) for s in sub_shapes)
+        self.sub_dims = tuple(c * r * s * m for c, r, s, m in self.sub_shapes)
+        self.eps = float(eps)
+
+    def forward(self, x: Tensor) -> Tensor:
+        pieces = x.split(self.sub_dims, dim=-1) if len(self.sub_dims) > 1 else (x,)
+        outputs = []
+        for piece, (c, r, s, m) in zip(pieces, self.sub_shapes):
+            positions = c * r * s
+            if positions >= 4 and m > 1:
+                grouped = piece.reshape(piece.shape[0], positions, m).transpose(1, 2)
+                normed = F.layer_norm(grouped, (positions,), eps=self.eps)
+                outputs.append(normed.transpose(1, 2).reshape(piece.shape[0], positions * m))
+            else:
+                outputs.append(F.layer_norm(piece, (positions * m,), eps=self.eps))
+        return torch.cat(outputs, dim=-1) if len(outputs) > 1 else outputs[0]
+
+
+class AlignedCrossViewGate(nn.Module):
+    """Coordinate-aligned, leave-self-out cross-view residual gate.
+
+    Properties:
+    1. Strictly cross-view (`j' != j` when `J > 1`): view `j`'s gate weights
+       `w_j(u_{-j})` depend solely on complementary evidence from the other
+       `J - 1` views, preventing quadratic self-spike memorization and making
+       single-view direct vs context interventions unconfounded.
+    2. Spectro-temporal-channel equivariance: aligns all views on their shared
+       `(channel C, time_segment S)` physical grid when available, plus global
+       cross-view context for `(channel, row)` and `(statistic)` modulation.
+    3. Non-destructive bounded modulation: returns raw logits mapped by the
+       caller via `1 + gain * tanh(logits / temperature) in [1 - gain, 1 + gain]`,
+       never annihilating views (`w >= 1 - gain > 0`) and matching `FG` and
+       `AC` parameter-for-parameter.
+    """
+    def __init__(
+        self,
+        feature_dims: Mapping[str, int],
+        layout_specs: Mapping[str, Sequence[tuple[int, int, int, int]]] | None,
+        embedding: int,
+        gate_mode: str,
+        chunk_bins: int = 32,
+    ):
+        super().__init__()
+        self.feature_dims = OrderedDict(feature_dims)
+        self.view_names = tuple(self.feature_dims.keys())
+        self.group_sizes_tuple = tuple(self.feature_dims.values())
+        self.view_count = J = len(self.view_names)
+        self.embedding = e = int(embedding)
+        self.gate_mode = gate_mode
+        self.chunk_bins = int(chunk_bins)
+        self.ctx_dim = e_g = max(4, e // 2)
+
+        if layout_specs is not None:
+            self.layouts = OrderedDict(
+                (name, tuple(tuple(int(x) for x in blk) for blk in layout_specs[name]))
+                for name in self.view_names
+            )
+        else:
+            self.layouts = OrderedDict(
+                (name, ((1, 1, 1, int(d)),)) for name, d in self.feature_dims.items()
+            )
+
+        primary = [self.layouts[name][0] for name in self.view_names]
+        c0, _, s0, _ = primary[0]
+        self.has_shared_grid = bool(
+            s0 > 1 and all(blk[0] == c0 and blk[2] == s0 for blk in primary)
+        )
+        self.grid_channels = c0 if self.has_shared_grid else 0
+        self.grid_segments = s0 if self.has_shared_grid else 0
+
+        # Per-view compact global summary projectors.
+        self.view_projs = nn.ModuleDict()
+        for name, d in self.feature_dims.items():
+            in_dim = 2 * self.chunk_bins if d > self.chunk_bins else d
+            self.view_projs[name] = nn.Sequential(
+                nn.Linear(in_dim, e_g),
+                nn.LayerNorm(e_g),
+                nn.GELU(),
+            )
+
+        # Leave-self-out mask (J, J): zero diagonal when J > 1.
+        loo = torch.ones(J, J, dtype=torch.float32)
+        if J > 1:
+            loo.fill_diagonal_(0.0)
+        self.register_buffer("loo_mask", loo, persistent=False)
+
+        self.glob_mlp = nn.Sequential(
+            nn.Linear(J * e_g, 2 * e),
+            nn.GELU(),
+            nn.Linear(2 * e, e),
+            nn.LayerNorm(e),
+        )
+        if self.has_shared_grid and gate_mode != "view_control":
+            self.loc_mlp = nn.Sequential(
+                nn.Linear(2 * J, 2 * e),
+                nn.GELU(),
+                nn.Linear(2 * e, e),
+                nn.LayerNorm(e),
+            )
+            loc_in_per_view = 2 * e
+        else:
+            self.loc_mlp = None
+            loc_in_per_view = 0
+
+        # Build a single final Linear layer `self.out_proj` (exposed at index -1)
+        # so zero-initialization and unit-test perturbation (`gate[-1].weight`)
+        # work uniformly with `dense` mode.
+        if gate_mode == "view_control":
+            self.factor_slices = None
+            self.out_proj = nn.Linear(e, J)
+        else:
+            # Each view j reads its own h_glob[:, j, :] (dim e) for factor logits,
+            # plus (if has_shared_grid) its aligned [h_loc, h_glob] (dim 2*e) for
+            # primary (c, s) local logits. Packing into one Linear keeps parameter
+            # initialization and state_dict clean; block-diagonal masking ensures
+            # view j's head only reads view j's leave-self-out representation!
+            factor_counts: list[int] = []
+            self.block_specs: list[list[tuple[int, int, int, int, bool, int, int, int]]] = []
+            total_factors = 0
+            for v_idx, name in enumerate(self.view_names):
+                v_blocks = []
+                v_count = 0
+                for b_idx, (c, r, s, m) in enumerate(self.layouts[name]):
+                    use_loc_grid = bool(self.loc_mlp is not None and b_idx == 0)
+                    n_cr = c * r
+                    n_cs = 0 if use_loc_grid else (c * s if s > 1 else 0)
+                    n_m = m
+                    v_blocks.append((c, r, s, m, use_loc_grid, n_cr, n_cs, n_m))
+                    v_count += n_cr + n_cs + n_m
+                self.block_specs.append(v_blocks)
+                factor_counts.append(v_count)
+                total_factors += v_count
+
+            self.factor_counts = tuple(factor_counts)
+            # Per-view factor projection: (sum_j K_j) outputs from e inputs,
+            # plus optional J local time-grid outputs from 2*e inputs -> packed cleanly:
+            # To avoid Jx parameter waste of a dense (J*e -> sum K_j) layer while
+            # keeping a single final Linear `out_proj` for `gate[-1]`, store:
+            #   - `factor_projs`: ModuleList of Linear(e, K_j) when loc_mlp is used, OR
+            #   Wait: let's check parameter count! `J = 10` views: if we use
+            #   `self.factor_projs = nn.ModuleList([nn.Linear(e, k) for k in factor_counts])`
+            #   and `self.out_proj = nn.Linear(2 * e, J)` (or `Linear(e, sum K_j)`):
+            #   Wait — what if `test_mvspan` modifies ONLY `gate[-1].weight`?
+            #   If `out_proj` is `nn.Linear(e + loc_in_per_view, total_out)` shared? No!
+            #   Wait: in `Linear(e, sum_j K_j)`, wait — if view j's factors read `h_glob[:, j, :]`,
+            #   that IS a batched/stacked weight `W_factor` of shape `(sum_j K_j, e)`!!
+            #   WAIT A SECOND!! LOOK AT THE SHAPE OF `nn.Linear(e, total_factors)`!!
+            #   `nn.Linear(e, total_factors).weight` HAS SHAPE `(total_factors, e)` —
+            #   EXACTLY `32 * 1,305 = 41,760` PARAMETERS (ZERO `Jx` WASTE!!)!!
+            #   Because slice `k_start:k_end` of `weight` `(K_j, e)` multiplies `h_glob[:, j, :]` `(B, e)`!!
+            total_loc = J if self.loc_mlp is not None else 0
+            # Pad e -> 2*e only for the J local rows, or use `out_proj = nn.Linear(2 * e, total_factors + total_loc)`!
+            # Check `2 * e * (1305 + 10) = 64 * 1315 = 84,160` parameters TOTAL on THU (still 100x smaller than 8.43M!!)!
+            in_width = 2 * e if self.loc_mlp is not None else e
+            self.out_proj = nn.Linear(in_width, total_factors + total_loc)
+
+        nn.init.zeros_(self.out_proj.weight)
+        nn.init.zeros_(self.out_proj.bias)
+
+    def __getitem__(self, idx: int) -> nn.Module:
+        if idx in (-1, 0):
+            return self.out_proj
+        raise IndexError(idx)
+
+    def _summarize_view(self, name: str, u_j: Tensor) -> Tensor:
+        b, d = u_j.shape
+        if d > self.chunk_bins:
+            chunks = torch.tensor_split(u_j, self.chunk_bins, dim=-1)
+            means = torch.stack([c.mean(-1) for c in chunks], dim=-1)
+            rms = torch.stack([(c.square().mean(-1) + 1e-6).sqrt() - 1.0 for c in chunks], dim=-1)
+            summary = torch.cat((means, rms), dim=-1)
+        else:
+            summary = u_j
+        return self.view_projs[name](summary)
+
+    def forward(self, u: Tensor) -> Tensor:
+        b = u.shape[0]
+        J, e = self.view_count, self.embedding
+        pieces = u.split(self.group_sizes_tuple, dim=-1)
+
+        # 1. Global per-view summaries -> leave-self-out global context (B, J, e)
+        q_glob = torch.stack(
+            [self._summarize_view(name, blk) for name, blk in zip(self.view_names, pieces)],
+            dim=1,
+        )  # (B, J, e_g)
+        glob_masked = (q_glob.unsqueeze(1) * self.loo_mask[None, :, :, None]).flatten(2)  # (B, J, J*e_g)
+        h_glob = self.glob_mlp(glob_masked)  # (B, J, e)
+
+        if self.gate_mode == "view_control":
+            return torch.einsum("bje,je->bj", h_glob, self.out_proj.weight) + self.out_proj.bias  # (B, J)
+
+        # 2. Optional aligned (C, S) local cross-view context (B, C, S, J, e)
+        if self.loc_mlp is not None:
+            c0, s0 = self.grid_channels, self.grid_segments
+            loc_summaries = []
+            for name, blk in zip(self.view_names, pieces):
+                sub_dims = tuple(c * r * s * m for c, r, s, m in self.layouts[name])
+                prim = blk if len(sub_dims) == 1 else blk.split(sub_dims, dim=-1)[0]
+                _, r0, _, m0 = self.layouts[name][0]
+                grid = prim.reshape(b, c0, r0, s0, m0).permute(0, 1, 3, 2, 4).reshape(b, c0, s0, r0 * m0)
+                mean_cs = grid.mean(-1)
+                rms_cs = (grid.square().mean(-1) + 1e-6).sqrt() - 1.0
+                loc_summaries.append(torch.stack((mean_cs, rms_cs), dim=-1))
+            q_loc = torch.stack(loc_summaries, dim=3)  # (B, C, S, J, 2)
+            loc_masked = (
+                q_loc.unsqueeze(3) * self.loo_mask[None, None, None, :, :, None]
+            ).flatten(4)  # (B, C, S, J, 2*J)
+            h_loc = self.loc_mlp(loc_masked)  # (B, C, S, J, e)
+            h_loc_mean = h_loc.mean(dim=(1, 2))  # (B, J, e)
+            glob_feat = torch.cat((h_glob, h_loc_mean), dim=-1)  # (B, J, 2*e)
+            loc_feat = torch.cat(
+                (h_loc, h_glob[:, None, None, :, :].expand(b, c0, s0, J, e)),
+                dim=-1,
+            )  # (B, C, S, J, 2*e)
+        else:
+            glob_feat = h_glob  # (B, J, e)
+            loc_feat = None
+
+        # 3. Slice per-view parameters from `self.out_proj` so view j ONLY reads view j's
+        #    leave-self-out features (strictly preserving non-self-leakage!).
+        weight = self.out_proj.weight
+        bias = self.out_proj.bias
+        total_factors = sum(self.factor_counts)
+        if loc_feat is not None:
+            w_loc = weight[total_factors:]  # (J, 2*e)
+            b_loc = bias[total_factors:]    # (J,)
+            loc_logits_all = torch.einsum("bcsjd,jd->bcsj", loc_feat, w_loc) + b_loc
+
+        outputs = []
+        offset = 0
+        for v_idx, v_count in enumerate(self.factor_counts):
+            w_v = weight[offset : offset + v_count]  # (K_j, in_width)
+            b_v = bias[offset : offset + v_count]    # (K_j,)
+            offset += v_count
+            factors_v = F.linear(glob_feat[:, v_idx, :], w_v, b_v)  # (B, K_j)
+
+            f_off = 0
+            view_blocks = []
+            for c, r, s, m, use_loc_grid, n_cr, n_cs, n_m in self.block_specs[v_idx]:
+                g_cr = factors_v[:, f_off : f_off + n_cr].reshape(b, c, r, 1, 1)
+                f_off += n_cr
+                if use_loc_grid:
+                    g_cs = loc_logits_all[:, :, :, v_idx].reshape(b, c, 1, s, 1)
+                elif n_cs > 0:
+                    g_cs = factors_v[:, f_off : f_off + n_cs].reshape(b, c, 1, s, 1)
+                    f_off += n_cs
+                else:
+                    g_cs = 0.0
+                g_m = factors_v[:, f_off : f_off + n_m].reshape(b, 1, 1, 1, m)
+                f_off += n_m
+                g_blk = (g_cr + g_cs + g_m).expand(b, c, r, s, m).reshape(b, c * r * s * m)
+                view_blocks.append(g_blk)
+            outputs.append(torch.cat(view_blocks, dim=-1) if len(view_blocks) > 1 else view_blocks[0])
+
+        return torch.cat(outputs, dim=-1)
+
+
 class FeatureGatedClassifier(nn.Module):
     """D feature weights after descriptor normalization and before view encoders.
 
-    feature: v = u * 2*sigmoid(G(u)); main model.
-    none:    v = u; deletion control (fewer parameters).
-    additive_control: v = u + (2*sigmoid(G(u))-1); exact same network/parameter
-                      count as feature, but bounded additive rather than
-                      multiplicative conditioning. A capacity/mechanism control.
-    view_control: repeat J predicted weights over each view's coordinates;
-                  same location and context, but fewer output parameters.
+    feature:          v = u * w(u); main multiplicative conditioning model.
+    none:             v = u; deletion control (fewer parameters).
+    additive_control: v = u + (w(u) - 1); exact same network/parameter count
+                      as feature, but bounded additive rather than multiplicative.
+    view_control:     repeat J predicted weights over each view's coordinates.
 
-    All modes share the same asinh -> per-view affine-free LayerNorm -> encode
-    -> joint classifier. No second normalization erases the applied feature gate.
+    Supports:
+    - `gate_arch='dense'` (v5 default): unstructured `D -> 2e -> e -> D` MLP with
+      `w = 2 * sigmoid(G(u))`.
+    - `gate_arch='aligned'` (v6): coordinate-aligned leave-self-out cross-view gate
+      with smooth non-destructive bounded gain `w = 1 + gate_gain * tanh(G(u)/temp)`.
+    - `descriptor_norm='view'` (v5 default) or `'stat'` (v6 per-statistic affine-free
+      LayerNorm when `layout_specs` are supplied).
     """
-    def __init__(self, feature_dims: Mapping[str, int], classes: int,
-                 width_base: int = 16, width_scale: int = 2,
-                 gate_mode: str = "feature", fusion: str = "joint"):
+    def __init__(
+        self,
+        feature_dims: Mapping[str, int],
+        classes: int,
+        width_base: int = 16,
+        width_scale: int = 2,
+        gate_mode: str = "feature",
+        fusion: str = "joint",
+        *,
+        gate_arch: str = "dense",
+        gate_gain: float = 0.85,
+        gate_temperature: float = 2.0,
+        descriptor_norm: str = "view",
+        layout_specs: Mapping[str, Sequence[tuple[int, int, int, int]]] | None = None,
+    ):
         super().__init__()
         if type(classes) is not int or classes < 2 or not feature_dims:
             raise ValueError("Require at least two classes and nonempty feature groups.")
@@ -242,15 +565,39 @@ class FeatureGatedClassifier(nn.Module):
             raise ValueError("Unknown gate_mode; use feature, none, additive_control or view_control.")
         if fusion not in {"joint", "additive"} or (fusion == "additive" and gate_mode != "none"):
             raise ValueError("The additive fusion diagnostic requires gate_mode=none.")
+        if gate_arch not in {"dense", "aligned"}:
+            raise ValueError("Unknown gate_arch; use dense or aligned.")
+        if descriptor_norm not in {"view", "stat"}:
+            raise ValueError("Unknown descriptor_norm; use view or stat.")
+        if not (0.0 < float(gate_gain) <= 1.0) or float(gate_temperature) <= 0.0:
+            raise ValueError("gate_gain must lie in (0, 1] and gate_temperature must be positive.")
+
         self.feature_dims = OrderedDict(feature_dims)
         self.classes, self.gate_mode, self.fusion = classes, gate_mode, fusion
+        self.gate_arch = gate_arch
+        self.gate_gain = float(gate_gain)
+        self.gate_temperature = float(gate_temperature)
+        self.descriptor_norm = descriptor_norm
         self.width_base, self.width_scale = width_base, width_scale
         self.widths = scaled_widths(width_base, width_scale)
         self.embedding = e = self.widths["embedding"]
         self.dimension = D = sum(self.feature_dims.values())
         self.view_count = J = len(self.feature_dims)
-        self.normalizers = nn.ModuleDict({name: nn.LayerNorm(d, eps=1e-5, elementwise_affine=False)
-                                         for name, d in self.feature_dims.items()})
+
+        if descriptor_norm == "stat" and layout_specs is not None:
+            for name, d in self.feature_dims.items():
+                if sum(c * r * s * m for c, r, s, m in layout_specs[name]) != d:
+                    raise ValueError(f"{name}: layout_specs product does not match feature_dim {d}.")
+            self.normalizers = nn.ModuleDict({
+                name: StatBlockNormalizer(layout_specs[name], eps=1e-5)
+                for name in self.feature_dims
+            })
+        else:
+            self.normalizers = nn.ModuleDict({
+                name: nn.LayerNorm(d, eps=1e-5, elementwise_affine=False)
+                for name, d in self.feature_dims.items()
+            })
+
         # Construct shared prediction modules before the optional gate. With the
         # same RNG seed, joint modes start from identical encoder/head weights.
         self.encoders = nn.ModuleDict({name: nn.Sequential(
@@ -267,13 +614,22 @@ class FeatureGatedClassifier(nn.Module):
                 nn.Linear(e, self.additive_width), nn.GELU(),
                 nn.Linear(self.additive_width, 2 * e), nn.GELU(), nn.Linear(2 * e, classes))
                 for name in self.feature_dims})
+
         self.gate = None
         if gate_mode != "none":
-            outputs = J if gate_mode == "view_control" else D
-            self.gate = nn.Sequential(nn.Linear(D, 2 * e), nn.GELU(),
-                                      nn.Linear(2 * e, e), nn.GELU(), nn.Linear(e, outputs))
-            nn.init.zeros_(self.gate[-1].weight)
-            nn.init.zeros_(self.gate[-1].bias)
+            if gate_arch == "dense":
+                outputs = J if gate_mode == "view_control" else D
+                self.gate = nn.Sequential(
+                    nn.Linear(D, 2 * e), nn.GELU(),
+                    nn.Linear(2 * e, e), nn.GELU(), nn.Linear(e, outputs),
+                )
+                nn.init.zeros_(self.gate[-1].weight)
+                nn.init.zeros_(self.gate[-1].bias)
+            else:
+                self.gate = AlignedCrossViewGate(
+                    self.feature_dims, layout_specs, e, gate_mode,
+                )
+
         self.register_buffer("group_sizes", torch.tensor(tuple(self.feature_dims.values()), dtype=torch.long),
                              persistent=False)
 
@@ -293,7 +649,11 @@ class FeatureGatedClassifier(nn.Module):
         """Returns B,D weights (or additive-control coefficients, not importance)."""
         if self.gate is None:
             return torch.ones_like(u)
-        weights = 2 * torch.sigmoid(self.gate(u))
+        raw = self.gate(u)
+        if self.gate_arch == "dense":
+            weights = 2 * torch.sigmoid(raw)
+        else:
+            weights = 1.0 + self.gate_gain * torch.tanh(raw / self.gate_temperature)
         if self.gate_mode == "view_control":
             weights = torch.repeat_interleave(weights, self.group_sizes, dim=-1)
         return weights
@@ -302,21 +662,7 @@ class FeatureGatedClassifier(nn.Module):
                                 feature_mask: Tensor | None = None,
                                 conditioning_mask: Tensor | None = None,
                                 frozen_weights: Tensor | None = None) -> dict:
-        """Intervene on normalized descriptors of a fixed predictor.
-
-        feature_mask removes direct values and keeps those output coordinates
-        zero, including for the additive control. For v4 compatibility it also
-        masks the conditioning input when conditioning_mask is omitted.
-        An explicit conditioning_mask overrides that context choice:
-          direct only: feature_mask=m, conditioning_mask=ones;
-          context only: feature_mask=None, conditioning_mask=m;
-          both paths: feature_mask=m, conditioning_mask=m.
-        frozen_weights caches weights from the unmodified input, detached from
-        the input graph. It is an evaluation operation, not a training option.
-        Combining frozen_weights and conditioning_mask is ambiguous and rejected.
-        Original LayerNorm outputs are not recomputed after masking. A masked
-        normalized coordinate is not a deleted physical measurement.
-        """
+        """Intervene on normalized descriptors of a fixed predictor."""
         if u.ndim != 2 or u.shape[1] != self.dimension or not torch.isfinite(u).all():
             raise ValueError(f"Expected finite normalized B,{self.dimension} features.")
         for name, mask in (("feature_mask", feature_mask), ("conditioning_mask", conditioning_mask)):
@@ -376,21 +722,48 @@ class Model(nn.Module):
         self.log_floor = float(getattr(args, "tf_log_floor", .001))
         if self.eps <= 0 or self.log_floor <= 0:
             raise ValueError("Positive, explicit feature epsilon and log floor are required.")
+        raw_active = getattr(args, "active_views", None)
+        self.active_views = tuple(
+            VIEW_NAMES if raw_active is None else (v for v in VIEW_NAMES if v in tuple(raw_active))
+        )
+        if raw_active is not None and (
+            len(set(raw_active)) != len(tuple(raw_active))
+            or set(raw_active) != set(self.active_views)
+            or not self.active_views
+        ):
+            raise ValueError(f"active_views must be a nonempty unique subset of {VIEW_NAMES}.")
+
         specs = {item["name"]: dict(item) for item in args.branches}
         if len(args.branches) != 7 or set(specs) != set(VIEW_NAMES[3:]):
             raise ValueError("Declare exactly the existing seven named analysis views.")
-        self.wf = BoundedWaveFilter(**dict(args.wf))
-        env = specs["envelope"]
-        self.carrier = GaussianBands(**env["carrier"])
-        self.modulation = GaussianBands(**env["modulation"])
-        self.lags = tuple(env["diagnostics"]["lags"])
-        if (self.carrier.count, self.modulation.count, self.lags) != (2, 3, (16, 32, 64)):
-            raise ValueError("This declared envelope readout requires 2 carriers, 3 modulation bands and lags 16/32/64.")
-        if float(env["diagnostics"]["epsilon"]) != self.eps:
-            raise ValueError("Envelope diagnostics and feature_epsilon must agree.")
+
+        # Always construct the 32 shared analysis parameters in identical order
+        # when full 10-view mode is active; for subset controls (`MVSPAN-base` /
+        # `MVSPAN-single`), construct only active operator modules so unused
+        # branches receive neither parameters nor zero gradients.
+        if "wavefilter" in self.active_views:
+            self.wf = BoundedWaveFilter(**dict(args.wf))
+        else:
+            self.wf = None
+        if "envelope" in self.active_views:
+            env = specs["envelope"]
+            self.carrier = GaussianBands(**env["carrier"])
+            self.modulation = GaussianBands(**env["modulation"])
+            self.lags = tuple(env["diagnostics"]["lags"])
+            if (self.carrier.count, self.modulation.count, self.lags) != (2, 3, (16, 32, 64)):
+                raise ValueError("This declared envelope readout requires 2 carriers, 3 modulation bands and lags 16/32/64.")
+            if float(env["diagnostics"]["epsilon"]) != self.eps:
+                raise ValueError("Envelope diagnostics and feature_epsilon must agree.")
+        else:
+            self.carrier = None
+            self.modulation = None
+            self.lags = ()
+
         self.transforms = nn.ModuleDict()
         self.coarse_groups = {}
         for name, rows in TF_ROWS.items():
+            if name not in self.active_views:
+                continue
             spec = specs[name]
             branch = TimeFrequencyBranch(spec["type"], self.in_channels,
                                          spec["transform"], spec["readout"])
@@ -398,17 +771,32 @@ class Model(nn.Module):
                 raise ValueError(f"{name}: changed rows require an explicit dimension/config revision.")
             self.transforms[name] = branch.transform
             self.coarse_groups[name] = 8 if name.startswith("stft_") else rows
-        self.feature_dims = expected_feature_dims(self.in_channels, self.readout_mode, self.bins)
+
+        self.layout_specs = expected_layout_specs(
+            self.in_channels, self.readout_mode, self.bins, active_views=self.active_views
+        )
+        self.feature_dims = expected_feature_dims(
+            self.in_channels, self.readout_mode, self.bins, active_views=self.active_views
+        )
         obsolete = ("branch_hidden", "embedding_dim", "fusion_hidden", "gate_hidden", "gate_enabled")
         present = [key for key in obsolete if hasattr(args, key)]
         if present:
             raise ValueError(f"Obsolete v3 width/gate keys: {present}; use width_base, width_scale, gate_mode.")
+
+        gate_arch = getattr(args, "gate_arch", "dense")
+        descriptor_norm = getattr(args, "descriptor_norm", "view")
         self.classifier = FeatureGatedClassifier(
             self.feature_dims, self.classes,
             width_base=getattr(args, "width_base", 16),
             width_scale=getattr(args, "width_scale", 2),
             gate_mode=getattr(args, "gate_mode", "feature"),
-            fusion=getattr(args, "fusion", "joint"))
+            fusion=getattr(args, "fusion", "joint"),
+            gate_arch=gate_arch,
+            gate_gain=float(getattr(args, "gate_gain", 0.85)),
+            gate_temperature=float(getattr(args, "gate_temperature", 2.0)),
+            descriptor_norm=descriptor_norm,
+            layout_specs=self.layout_specs,
+        )
 
     def _envelope_features(self, x: Tensor) -> Tensor:
         n = x.shape[-1]
@@ -450,10 +838,16 @@ class Model(nn.Module):
                 or not x.is_floating_point() or not torch.isfinite(x).all()):
             raise ValueError("MV-SPAN feature-gated configuration expects finite float B,4096,C input from native DataFactory.")
         signal = x.transpose(1, 2)
-        waveforms = OrderedDict(identity=signal, hilbert=self._analytic_envelope(signal),
-                                wavefilter=self.wf(signal))
         features = OrderedDict()
-        for name, value in waveforms.items():
+        for name in ("identity", "hilbert", "wavefilter"):
+            if name not in self.active_views:
+                continue
+            if name == "identity":
+                value = signal
+            elif name == "hilbert":
+                value = self._analytic_envelope(signal)
+            else:
+                value = self.wf(signal)
             if self.readout_mode == "fine":
                 features[name] = multiscale_waveform_features(value, self.bins, self.eps)
             else:
@@ -461,12 +855,13 @@ class Model(nn.Module):
                 features[name] = torch.stack(((value.square().mean(-1) + self.eps).sqrt(),
                                               (centered.square().mean(-1) + self.eps).sqrt(),
                                               value.abs().mean(-1)), -1).flatten(1)
-        features["envelope"] = self._envelope_features(signal)
+        if "envelope" in self.active_views:
+            features["envelope"] = self._envelope_features(signal)
         for name, transform in self.transforms.items():
             features[name] = time_frequency_features(transform.coefficients(x), self.bins,
                                                     self.eps, self.log_floor, self.readout_mode,
                                                     self.coarse_groups[name])
-        return OrderedDict((name, features[name]) for name in VIEW_NAMES)
+        return OrderedDict((name, features[name]) for name in self.active_views)
 
     def forward(self, x: Tensor, data_id=None, task_id=None) -> Tensor:
         return self.classifier(self.extract_features(x))
@@ -476,4 +871,4 @@ class Model(nn.Module):
         return {**self.classifier.forward_details(features), "features": features}
 
     def descriptor_names(self) -> OrderedDict:
-        return descriptor_names(self.in_channels, self.readout_mode, self.bins)
+        return descriptor_names(self.in_channels, self.readout_mode, self.bins, active_views=self.active_views)
