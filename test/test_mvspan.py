@@ -100,3 +100,72 @@ def test_aligned_gate_neutral_init_parameter_parity_and_leave_self_out() -> None
     delta_direct = full_logits - direct_out["logits"]
     delta_ctx_given_direct = direct_out["logits"] - both_out["logits"]
     torch.testing.assert_close(delta_total, delta_direct + delta_ctx_given_direct, rtol=1e-6, atol=1e-6)
+
+
+def test_v6_1_aligned_st_spectral_contrast_preservation_and_parity() -> None:
+    layouts = expected_layout_specs(
+        channels=3, mode="fine", bins=4, active_views=("identity", "envelope", "stft_short", "morlet")
+    )
+    dims = expected_feature_dims(
+        channels=3, mode="fine", bins=4, active_views=("identity", "envelope", "stft_short", "morlet")
+    )
+    features = {name: torch.randn(4, d) for name, d in dims.items()}
+
+    models = {}
+    for mode in ("feature", "additive_control", "none", "view_control"):
+        torch.manual_seed(123)
+        models[mode] = FeatureGatedClassifier(
+            dims,
+            classes=6,
+            gate_mode=mode,
+            gate_arch="aligned_st",
+            gate_gain=0.85,
+            gate_temperature=1.5,
+            descriptor_norm="view",
+            encoder_input_scale="sqrt_dim",
+            head_input_norm=True,
+            layout_specs=layouts,
+        )
+
+    base_logits = models["feature"](features)
+    for mode, m in models.items():
+        # Neutral init equivalence across all 4 arms
+        torch.testing.assert_close(m(features), base_logits, rtol=1e-6, atol=1e-6)
+    assert sum(p.numel() for p in models["feature"].parameters()) == sum(
+        p.numel() for p in models["additive_control"].parameters()
+    )
+
+    fg = models["feature"].eval()
+    ac = models["additive_control"].eval()
+    with torch.no_grad():
+        fg.gate[-1].weight.normal_(std=0.3)
+        fg.gate[-1].bias.normal_(std=0.05)
+        ac.load_state_dict(fg.state_dict(), strict=True)
+
+    u = fg.prepare_features(features)
+    # 1. Verify exact leave-self-out invariance + intervention identity
+    d0 = dims["identity"]
+    mask0 = torch.ones(u.shape[1], dtype=u.dtype)
+    mask0[:d0] = 0.0
+    w_full = fg.feature_weights(u)
+    w_m0 = fg.feature_weights(u * mask0)
+    torch.testing.assert_close(w_full[:, :d0], w_m0[:, :d0], rtol=0, atol=0)
+    assert not torch.allclose(w_full[:, d0:], w_m0[:, d0:])
+
+    # 2. Verify Proposition 1: Spectral-Contrast Preservation in FG vs Zero Contrast Modulation in AC
+    # Locate stft_short slice (C=3, R=65, S=5, M=4)
+    stft_start = dims["identity"] + dims["envelope"]
+    stft_end = stft_start + dims["stft_short"]
+    u_stft = u[:, stft_start:stft_end].reshape(4, 3, 65, 5, 4)
+    v_fg = fg.forward_from_normalized(u)["modulated_features"][:, stft_start:stft_end].reshape(4, 3, 65, 5, 4)
+    v_ac = ac.forward_from_normalized(u)["modulated_features"][:, stft_start:stft_end].reshape(4, 3, 65, 5, 4)
+    w_stft = w_full[:, stft_start:stft_end].reshape(4, 3, 65, 5, 4)
+
+    # Zero-sum spectral contrast vector q across R=65 rows (1^T q == 0)
+    q = torch.linspace(-1.0, 1.0, 65)
+    q = q - q.mean()
+    contrast_u = torch.einsum("r,bcrsf->bcsf", q, u_stft)
+    contrast_fg = torch.einsum("r,bcrsf->bcsf", q, v_fg)
+    contrast_ac = torch.einsum("r,bcrsf->bcsf", q, v_ac)
+    torch.testing.assert_close(contrast_fg, w_stft[:, :, 0, :, :] * contrast_u, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(contrast_ac, contrast_u, rtol=1e-5, atol=1e-5)

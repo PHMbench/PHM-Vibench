@@ -524,6 +524,253 @@ class AlignedCrossViewGate(nn.Module):
         return torch.cat(outputs, dim=-1)
 
 
+
+class _ScaledLinear(nn.Linear):
+    """Linear layer with fixed input-dimension step-size balancing (zero extra parameters).
+
+    Initializes effective weights identically to standard `nn.Linear(in_features, out_features)`,
+    while scaling Adam updates by `input_scale` (e.g. `sqrt(d_min / d_j)`) so high-dimensional
+    views (`stft_short/long`) cannot dominate low-dimensional physical views by 26x.
+    """
+    def __init__(self, in_features: int, out_features: int, bias: bool = True, input_scale: float = 1.0) -> None:
+        super().__init__(in_features, out_features, bias=bias)
+        self.input_scale = float(input_scale)
+        if self.input_scale <= 0.0:
+            raise ValueError("input_scale must be positive.")
+        if self.input_scale != 1.0:
+            with torch.no_grad():
+                self.weight.div_(self.input_scale)
+
+    def forward(self, input: Tensor) -> Tensor:
+        if self.input_scale == 1.0:
+            return F.linear(input, self.weight, self.bias)
+        return F.linear(input, self.weight * self.input_scale, self.bias)
+
+
+class AlignedSpatiotemporalGate(nn.Module):
+    """Spectral-contrast-preserving, leave-self-out spatiotemporal cross-view residual gate (v6.1).
+
+    Modulates `(channel c, time_segment s) + (statistic m)` from complementary `j' != j`
+    views while broadcasting uniformly across frequency/scale rows `r = 1..R_j` and
+    zero-centering per-view gate logits:
+    1. Preserves every zero-sum intra-channel spectral peak-to-floor contrast `q^T u_{c,:,s,m}`
+       (`1^T q = 0`) without baseline-offset sign inversion (`q^T (w u) = w (q^T u)`),
+       whereas equal-parameter additive conditioning cancels out on spectral contrasts
+       (`q^T (u + (w - 1)1) = q^T u`) and cannot suppress noisy-channel variance.
+    2. Prevents global logit-temperature ceiling saturation via per-view zero-mean raw logits.
+    3. Strictly leave-self-out (`j' != j` when `J > 1`) for unconfounded direct vs context interventions.
+    """
+    def __init__(
+        self,
+        feature_dims: Mapping[str, int],
+        layout_specs: Mapping[str, Sequence[tuple[int, int, int, int]]] | None,
+        embedding: int,
+        gate_mode: str,
+        chunk_bins: int = 32,
+    ):
+        super().__init__()
+        self.feature_dims = OrderedDict(feature_dims)
+        self.view_names = tuple(self.feature_dims.keys())
+        self.group_sizes_tuple = tuple(self.feature_dims.values())
+        self.view_count = J = len(self.view_names)
+        self.embedding = e = int(embedding)
+        self.gate_mode = gate_mode
+        self.chunk_bins = int(chunk_bins)
+        self.ctx_dim = e_g = max(4, e // 2)
+
+        if layout_specs is not None:
+            self.layouts = OrderedDict(
+                (name, tuple(tuple(int(x) for x in blk) for blk in layout_specs[name]))
+                for name in self.view_names
+            )
+        else:
+            self.layouts = OrderedDict(
+                (name, ((1, 1, 1, int(d)),)) for name, d in self.feature_dims.items()
+            )
+
+        primary = [self.layouts[name][0] for name in self.view_names]
+        c0, _, s0, _ = primary[0]
+        self.has_shared_grid = bool(
+            s0 > 1 and all(blk[0] == c0 and blk[2] == s0 for blk in primary)
+        )
+        self.grid_channels = c0 if self.has_shared_grid else 0
+        self.grid_segments = s0 if self.has_shared_grid else 0
+
+        self.view_projs = nn.ModuleDict()
+        for name, d in self.feature_dims.items():
+            blks = self.layouts[name]
+            c, _, s, m = blks[0]
+            if self.has_shared_grid:
+                extra_m = sum(b[3] for b in blks[1:])
+                in_dim = c + s + 2 * m + 2 * extra_m
+            else:
+                in_dim = 2 * self.chunk_bins if d > self.chunk_bins else d
+            self.view_projs[name] = nn.Sequential(
+                nn.Linear(in_dim, e_g),
+                nn.LayerNorm(e_g),
+                nn.GELU(),
+            )
+
+        loo = torch.ones(J, J, dtype=torch.float32)
+        if J > 1:
+            loo.fill_diagonal_(0.0)
+        self.register_buffer("loo_mask", loo, persistent=False)
+
+        self.glob_mlp = nn.Sequential(
+            nn.Linear(J * e_g, 2 * e),
+            nn.GELU(),
+            nn.Linear(2 * e, e),
+            nn.LayerNorm(e),
+        )
+        if self.has_shared_grid and gate_mode != "view_control":
+            self.loc_mlp = nn.Sequential(
+                nn.Linear(2 * J, 2 * e),
+                nn.GELU(),
+                nn.Linear(2 * e, e),
+                nn.LayerNorm(e),
+            )
+            in_width = 3 * e
+        else:
+            self.loc_mlp = None
+            in_width = e
+
+        if gate_mode == "view_control":
+            self.block_specs = []
+            self.factor_counts = ()
+            self.out_proj = nn.Linear(e, J)
+        else:
+            self.block_specs = []
+            factor_counts: list[int] = []
+            for name in self.view_names:
+                v_blocks = []
+                v_cnt = 0
+                for b_idx, (c, r, s, m) in enumerate(self.layouts[name]):
+                    use_loc = bool(self.loc_mlp is not None and b_idx == 0)
+                    n_cs = 0 if use_loc else (c * s if c * s > 1 else 0)
+                    n_m = m
+                    v_blocks.append((c, r, s, m, use_loc, n_cs, n_m))
+                    v_cnt += n_cs + n_m
+                self.block_specs.append(v_blocks)
+                factor_counts.append(v_cnt)
+            self.factor_counts = tuple(factor_counts)
+            total_loc = J if self.loc_mlp is not None else 0
+            self.out_proj = nn.Linear(in_width, sum(self.factor_counts) + total_loc)
+
+        nn.init.zeros_(self.out_proj.weight)
+        nn.init.zeros_(self.out_proj.bias)
+
+    def __getitem__(self, idx: int) -> nn.Module:
+        if idx in (-1, 0):
+            return self.out_proj
+        raise IndexError(idx)
+
+    def _summarize_view(self, name: str, blk: Tensor) -> Tensor:
+        b, d = blk.shape
+        if not self.has_shared_grid:
+            if d > self.chunk_bins:
+                chunks = torch.tensor_split(blk, self.chunk_bins, dim=-1)
+                means = torch.stack([c.mean(-1) for c in chunks], dim=-1)
+                rms = torch.stack([(c.square().mean(-1) + 1e-6).sqrt() - 1.0 for c in chunks], dim=-1)
+                summary = torch.cat((means, rms), dim=-1)
+            else:
+                summary = blk
+            return self.view_projs[name](summary)
+
+        layouts = self.layouts[name]
+        sub_dims = tuple(c * r * s * m for c, r, s, m in layouts)
+        subs = blk.split(sub_dims, dim=-1) if len(sub_dims) > 1 else (blk,)
+        c, r, s, m = layouts[0]
+        g0 = subs[0].reshape(b, c, r, s, m)
+        ch_rms = (g0.square().mean(dim=(2, 3, 4)) + 1e-6).sqrt() - 1.0
+        seg_rms = (g0.square().mean(dim=(1, 2, 4)) + 1e-6).sqrt() - 1.0
+        st_mean = g0.mean(dim=(1, 2, 3))
+        st_rms = (g0.square().mean(dim=(1, 2, 3)) + 1e-6).sqrt() - 1.0
+        parts = [ch_rms, seg_rms, st_mean, st_rms]
+        for sub_t, (ec, er, es, em) in zip(subs[1:], layouts[1:]):
+            ge = sub_t.reshape(b, ec * er * es, em)
+            parts.append(ge.mean(dim=1))
+            parts.append((ge.square().mean(dim=1) + 1e-6).sqrt() - 1.0)
+        return self.view_projs[name](torch.cat(parts, dim=-1))
+
+    def forward(self, u: Tensor) -> Tensor:
+        b = u.shape[0]
+        J, e = self.view_count, self.embedding
+        pieces = u.split(self.group_sizes_tuple, dim=-1)
+        q_glob = torch.stack(
+            [self._summarize_view(name, blk) for name, blk in zip(self.view_names, pieces)],
+            dim=1,
+        )
+        glob_masked = (q_glob.unsqueeze(1) * self.loo_mask[None, :, :, None]).flatten(2)
+        h_glob = self.glob_mlp(glob_masked)
+
+        if self.gate_mode == "view_control":
+            raw = torch.einsum("bje,je->bj", h_glob, self.out_proj.weight) + self.out_proj.bias
+            return raw - raw.mean(dim=-1, keepdim=True) if J > 1 else raw
+
+        if self.loc_mlp is not None:
+            c0, s0 = self.grid_channels, self.grid_segments
+            loc_summaries = []
+            for name, blk in zip(self.view_names, pieces):
+                sub_dims = tuple(c * r * s * m for c, r, s, m in self.layouts[name])
+                prim = blk if len(sub_dims) == 1 else blk.split(sub_dims, dim=-1)[0]
+                _, r0, _, m0 = self.layouts[name][0]
+                grid = prim.reshape(b, c0, r0, s0, m0).permute(0, 1, 3, 2, 4).reshape(b, c0, s0, r0 * m0)
+                rms_cs = (grid.square().mean(-1) + 1e-6).sqrt() - 1.0
+                max_cs = grid.abs().amax(-1) / 3.0 - 0.5
+                loc_summaries.append(torch.stack((rms_cs, max_cs), dim=-1))
+            q_loc = torch.stack(loc_summaries, dim=3)
+            loc_masked = (
+                q_loc.unsqueeze(3) * self.loo_mask[None, None, None, :, :, None]
+            ).flatten(4)
+            h_loc = self.loc_mlp(loc_masked)
+            h_chan = h_loc.mean(dim=2, keepdim=True).expand(b, c0, s0, J, e)
+            glob_feat = torch.cat((h_glob, h_loc.mean(dim=(1, 2)), h_loc.amax(dim=(1, 2))), dim=-1)
+            loc_feat = torch.cat(
+                (h_loc, h_chan, h_glob[:, None, None, :, :].expand(b, c0, s0, J, e)),
+                dim=-1,
+            )
+        else:
+            glob_feat = h_glob
+            loc_feat = None
+
+        weight = self.out_proj.weight
+        bias = self.out_proj.bias
+        total_factors = sum(self.factor_counts)
+        if loc_feat is not None:
+            w_loc = weight[total_factors:]
+            b_loc = bias[total_factors:]
+            loc_logits_all = torch.einsum("bcsjd,jd->bcsj", loc_feat, w_loc) + b_loc
+
+        outputs = []
+        offset = 0
+        for v_idx, v_cnt in enumerate(self.factor_counts):
+            factors_v = F.linear(
+                glob_feat[:, v_idx, :],
+                weight[offset : offset + v_cnt],
+                bias[offset : offset + v_cnt],
+            )
+            offset += v_cnt
+            f_off = 0
+            v_blocks = []
+            for c, r, s, m, use_loc, n_cs, n_m in self.block_specs[v_idx]:
+                if use_loc:
+                    g_cs = loc_logits_all[:, :, :, v_idx].reshape(b, c, 1, s, 1)
+                elif n_cs > 0:
+                    g_cs = factors_v[:, f_off : f_off + n_cs].reshape(b, c, 1, s, 1)
+                    f_off += n_cs
+                else:
+                    g_cs = 0.0
+                g_m = factors_v[:, f_off : f_off + n_m].reshape(b, 1, 1, 1, m)
+                f_off += n_m
+                v_blocks.append((g_cs + g_m).expand(b, c, r, s, m).reshape(b, c * r * s * m))
+            raw_v = torch.cat(v_blocks, dim=-1) if len(v_blocks) > 1 else v_blocks[0]
+            if raw_v.shape[-1] > 1:
+                raw_v = raw_v - raw_v.mean(dim=-1, keepdim=True)
+            outputs.append(raw_v)
+
+        return torch.cat(outputs, dim=-1)
+
+
 class FeatureGatedClassifier(nn.Module):
     """D feature weights after descriptor normalization and before view encoders.
 
@@ -554,6 +801,8 @@ class FeatureGatedClassifier(nn.Module):
         gate_gain: float = 0.85,
         gate_temperature: float = 2.0,
         descriptor_norm: str = "view",
+        encoder_input_scale: str = "none",
+        head_input_norm: bool = False,
         layout_specs: Mapping[str, Sequence[tuple[int, int, int, int]]] | None = None,
     ):
         super().__init__()
@@ -565,10 +814,12 @@ class FeatureGatedClassifier(nn.Module):
             raise ValueError("Unknown gate_mode; use feature, none, additive_control or view_control.")
         if fusion not in {"joint", "additive"} or (fusion == "additive" and gate_mode != "none"):
             raise ValueError("The additive fusion diagnostic requires gate_mode=none.")
-        if gate_arch not in {"dense", "aligned"}:
-            raise ValueError("Unknown gate_arch; use dense or aligned.")
+        if gate_arch not in {"dense", "aligned", "aligned_st"}:
+            raise ValueError("Unknown gate_arch; use dense, aligned, or aligned_st.")
         if descriptor_norm not in {"view", "stat"}:
             raise ValueError("Unknown descriptor_norm; use view or stat.")
+        if encoder_input_scale not in {"none", "sqrt_dim"}:
+            raise ValueError("Unknown encoder_input_scale; use none or sqrt_dim.")
         if not (0.0 < float(gate_gain) <= 1.0) or float(gate_temperature) <= 0.0:
             raise ValueError("gate_gain must lie in (0, 1] and gate_temperature must be positive.")
 
@@ -578,6 +829,8 @@ class FeatureGatedClassifier(nn.Module):
         self.gate_gain = float(gate_gain)
         self.gate_temperature = float(gate_temperature)
         self.descriptor_norm = descriptor_norm
+        self.encoder_input_scale = encoder_input_scale
+        self.head_input_norm = bool(head_input_norm)
         self.width_base, self.width_scale = width_base, width_scale
         self.widths = scaled_widths(width_base, width_scale)
         self.embedding = e = self.widths["embedding"]
@@ -600,9 +853,18 @@ class FeatureGatedClassifier(nn.Module):
 
         # Construct shared prediction modules before the optional gate. With the
         # same RNG seed, joint modes start from identical encoder/head weights.
-        self.encoders = nn.ModuleDict({name: nn.Sequential(
-            nn.Linear(d, 2 * e), nn.GELU(), nn.Linear(2 * e, e), nn.GELU())
-            for name, d in self.feature_dims.items()})
+        d_min = min(self.feature_dims.values())
+        self.encoders = nn.ModuleDict({
+            name: nn.Sequential(
+                nn.Linear(d, 2 * e)
+                if encoder_input_scale == "none"
+                else _ScaledLinear(d, 2 * e, input_scale=math.sqrt(d_min / d)),
+                nn.GELU(),
+                nn.Linear(2 * e, e),
+                nn.GELU(),
+            )
+            for name, d in self.feature_dims.items()
+        })
         if fusion == "joint":
             self.head = nn.Sequential(nn.Linear(J * e, 4 * e), nn.GELU(),
                                       nn.Linear(4 * e, 2 * e), nn.GELU(), nn.Linear(2 * e, classes))
@@ -625,8 +887,12 @@ class FeatureGatedClassifier(nn.Module):
                 )
                 nn.init.zeros_(self.gate[-1].weight)
                 nn.init.zeros_(self.gate[-1].bias)
-            else:
+            elif gate_arch == "aligned":
                 self.gate = AlignedCrossViewGate(
+                    self.feature_dims, layout_specs, e, gate_mode,
+                )
+            else:
+                self.gate = AlignedSpatiotemporalGate(
                     self.feature_dims, layout_specs, e, gate_mode,
                 )
 
@@ -687,9 +953,15 @@ class FeatureGatedClassifier(nn.Module):
         embeddings = OrderedDict((name, self.encoders[name](block))
                                  for name, block in zip(self.feature_dims, pieces))
         if self.fusion == "joint":
-            logits = self.head(torch.cat(tuple(embeddings.values()), dim=-1))
+            joint_emb = torch.cat(tuple(embeddings.values()), dim=-1)
+            if self.head_input_norm:
+                joint_emb = F.layer_norm(joint_emb, (joint_emb.shape[-1],), eps=1e-5)
+            logits = self.head(joint_emb)
         else:
-            logits = torch.stack([self.heads[name](h) for name, h in embeddings.items()]).sum(0)
+            logits = torch.stack([
+                self.heads[name](F.layer_norm(h, (h.shape[-1],), eps=1e-5) if self.head_input_norm else h)
+                for name, h in embeddings.items()
+            ]).sum(0)
         return {"logits": logits, "weights": weights,
                 "modulated_features": modulated, "embeddings": embeddings}
 
@@ -795,6 +1067,8 @@ class Model(nn.Module):
             gate_gain=float(getattr(args, "gate_gain", 0.85)),
             gate_temperature=float(getattr(args, "gate_temperature", 2.0)),
             descriptor_norm=descriptor_norm,
+            encoder_input_scale=getattr(args, "encoder_input_scale", "none"),
+            head_input_norm=bool(getattr(args, "head_input_norm", False)),
             layout_specs=self.layout_specs,
         )
 
