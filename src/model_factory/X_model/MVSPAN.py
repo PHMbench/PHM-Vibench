@@ -35,14 +35,14 @@ def expected_layout_specs(
     active_views: Sequence[str] | None = None,
 ) -> OrderedDict[str, tuple[tuple[int, int, int, int], ...]]:
     """Return 4D sub-block layouts (C, R, S, M) in exact flatten order."""
-    if channels < 1 or bins < 1 or mode not in {"fine", "coarse"}:
-        raise ValueError("Require positive channels/bins and fine or coarse readout.")
+    if channels < 1 or bins < 1 or mode not in {"fine", "coarse", "anchored_ms"}:
+        raise ValueError("Require positive channels/bins and fine, coarse or anchored_ms readout.")
     selected = tuple(VIEW_NAMES if active_views is None else active_views)
     if not selected or len(set(selected)) != len(selected) or any(v not in VIEW_NAMES for v in selected):
         raise ValueError(f"active_views must be a nonempty unique subset of {VIEW_NAMES}.")
     selected = tuple(v for v in VIEW_NAMES if v in selected)
     layouts: dict[str, tuple[tuple[int, int, int, int], ...]] = {}
-    if mode == "fine":
+    if mode in ("fine", "anchored_ms"):
         segments = bins + 1
         for name in VIEW_NAMES[:3]:
             layouts[name] = ((channels, 1, segments, 10),)
@@ -138,7 +138,7 @@ def time_frequency_features(coeff: Tensor, bins: int, eps: float,
             std = torch.linalg.vector_norm(part - mean.unsqueeze(-1), dim=-1) / math.sqrt(part.shape[-1])
             result.append(torch.stack((mean, std), -1))
         return torch.stack(result, -2).flatten(1)
-    if mode != "fine" or power.shape[-1] // bins < 2:
+    if mode not in ("fine", "anchored_ms") or power.shape[-1] // bins < 2:
         raise ValueError("Fine TF readout needs at least two valid centers in each bin.")
     # Keep every original frequency/scale row; partition only valid time centers.
     result = []
@@ -804,6 +804,10 @@ class FeatureGatedClassifier(nn.Module):
         encoder_input_scale: str = "none",
         head_input_norm: bool = False,
         layout_specs: Mapping[str, Sequence[tuple[int, int, int, int]]] | None = None,
+        coarse_dims: Mapping[str, int] | None = None,
+        fine_droppath: float = 0.0,
+        tau_pool: str = "none",
+        band_mask_prob: float = 0.0,
     ):
         super().__init__()
         if type(classes) is not int or classes < 2 or not feature_dims:
@@ -854,19 +858,46 @@ class FeatureGatedClassifier(nn.Module):
         # Construct shared prediction modules before the optional gate. With the
         # same RNG seed, joint modes start from identical encoder/head weights.
         d_min = min(self.feature_dims.values())
-        self.encoders = nn.ModuleDict({
-            name: nn.Sequential(
-                nn.Linear(d, 2 * e)
+        self.coarse_dims = dict(coarse_dims) if coarse_dims else {}
+        self.fine_droppath = float(fine_droppath)
+        self.tau_pool = tau_pool
+        self.band_mask_prob = float(band_mask_prob)
+        self.layout_specs = {k: list(v) for k, v in (layout_specs or {}).items()}
+        if self.tau_pool not in ("none", "mean_std"):
+            raise ValueError("tau_pool must be none or mean_std")
+        if not (0.0 <= self.fine_droppath < 1.0) or not (0.0 <= self.band_mask_prob < 1.0):
+            raise ValueError("fine_droppath/band_mask_prob must lie in [0,1)")
+        if self.coarse_dims and tuple(self.coarse_dims) != tuple(self.feature_dims):
+            raise ValueError("coarse_dims keys must match the fine feature views")
+
+        def pooled_dim(spec):
+            c, r, s, m = spec
+            return c * r * (2 if self.tau_pool == "mean_std" else s) * m
+
+        if self.tau_pool == "mean_std":
+            if not self.layout_specs or tuple(self.layout_specs) != tuple(self.feature_dims):
+                raise ValueError("tau_pool=mean_std requires layout_specs for every view")
+            enc_input = {n: sum(pooled_dim(b) for b in self.layout_specs[n]) for n in self.feature_dims}
+        else:
+            enc_input = dict(self.feature_dims)
+
+        def enc(dim):
+            return nn.Sequential(
+                nn.Linear(dim, 2 * e)
                 if encoder_input_scale == "none"
-                else _ScaledLinear(d, 2 * e, input_scale=math.sqrt(d_min / d)),
+                else _ScaledLinear(dim, 2 * e, input_scale=math.sqrt(d_min / dim)),
                 nn.GELU(),
                 nn.Linear(2 * e, e),
                 nn.GELU(),
             )
-            for name, d in self.feature_dims.items()
-        })
+
+        self.encoders = nn.ModuleDict({name: enc(d) for name, d in enc_input.items()})
+        self.coarse_normalizers = nn.ModuleDict(
+            {name: nn.LayerNorm(dim, elementwise_affine=False) for name, dim in self.coarse_dims.items()})
+        self.coarse_encoders = nn.ModuleDict({name: enc(dim) for name, dim in self.coarse_dims.items()})
+        head_in = J * e * (2 if self.coarse_dims else 1)
         if fusion == "joint":
-            self.head = nn.Sequential(nn.Linear(J * e, 4 * e), nn.GELU(),
+            self.head = nn.Sequential(nn.Linear(head_in, 4 * e), nn.GELU(),
                                       nn.Linear(4 * e, 2 * e), nn.GELU(), nn.Linear(2 * e, classes))
         else:
             joint_params = (J * e + 1) * (4 * e) + (4 * e + 1) * (2 * e) + (2 * e + 1) * classes
@@ -927,7 +958,8 @@ class FeatureGatedClassifier(nn.Module):
     def forward_from_normalized(self, u: Tensor, *,
                                 feature_mask: Tensor | None = None,
                                 conditioning_mask: Tensor | None = None,
-                                frozen_weights: Tensor | None = None) -> dict:
+                                frozen_weights: Tensor | None = None,
+                                coarse_features: Mapping[str, Tensor] | None = None) -> dict:
         """Intervene on normalized descriptors of a fixed predictor."""
         if u.ndim != 2 or u.shape[1] != self.dimension or not torch.isfinite(u).all():
             raise ValueError(f"Expected finite normalized B,{self.dimension} features.")
@@ -950,10 +982,22 @@ class FeatureGatedClassifier(nn.Module):
         if feature_mask is not None:
             modulated = modulated * feature_mask
         pieces = modulated.split(tuple(self.feature_dims.values()), dim=-1)
-        embeddings = OrderedDict((name, self.encoders[name](block))
+        embeddings = OrderedDict((name, self.encoders[name](self._fine_transform(block, name)))
                                  for name, block in zip(self.feature_dims, pieces))
+        if coarse_features is not None:
+            if not self.coarse_dims:
+                raise ValueError("coarse features supplied but classifier built without coarse_dims")
+            cemb = [self.coarse_encoders[name](self.coarse_normalizers[name](torch.asinh(coarse_features[name])))
+                    for name in self.feature_dims]
+        else:
+            cemb = None
         if self.fusion == "joint":
-            joint_emb = torch.cat(tuple(embeddings.values()), dim=-1)
+            fine_emb = torch.cat(tuple(embeddings.values()), dim=-1)
+            if self.training and self.fine_droppath > 0.0:
+                keep = 1.0 - self.fine_droppath
+                gate_dp = (torch.rand(fine_emb.shape[0], 1, device=fine_emb.device) < keep)
+                fine_emb = fine_emb * gate_dp / keep
+            joint_emb = torch.cat((fine_emb, torch.cat(cemb, dim=-1)), dim=-1) if cemb else fine_emb
             if self.head_input_norm:
                 joint_emb = F.layer_norm(joint_emb, (joint_emb.shape[-1],), eps=1e-5)
             logits = self.head(joint_emb)
@@ -965,12 +1009,43 @@ class FeatureGatedClassifier(nn.Module):
         return {"logits": logits, "weights": weights,
                 "modulated_features": modulated, "embeddings": embeddings}
 
-    def forward(self, features: Mapping[str, Tensor]) -> Tensor:
-        return self.forward_from_normalized(self.prepare_features(features))["logits"]
+    def forward(self, features: Mapping[str, Tensor], coarse_features: Mapping[str, Tensor] | None = None) -> Tensor:
+        return self.forward_from_normalized(self.prepare_features(features), coarse_features=coarse_features)["logits"]
 
-    def forward_details(self, features: Mapping[str, Tensor]) -> dict:
+    def forward_details(self, features: Mapping[str, Tensor], coarse_features: Mapping[str, Tensor] | None = None) -> dict:
         u = self.prepare_features(features)
-        return {**self.forward_from_normalized(u), "normalized_features": u}
+        return {**self.forward_from_normalized(u, coarse_features=coarse_features), "normalized_features": u}
+
+    def _fine_transform(self, block: Tensor, name: str) -> Tensor:
+        """Encoder-input transform on a calibrated fine block. The gate/calibration
+        upstream consumed full-resolution u; only the encoder input is pooled/masked."""
+        specs = self.layout_specs.get(name) if self.tau_pool == "mean_std" else None
+        out_chunks, off = [], 0
+        for spec in (specs or [None]):
+            if spec is None:
+                out_chunks.append(block if not out_chunks else block)
+                break
+            c, r, s, m = spec
+            size = c * r * s * m
+            x = block[:, off:off + size].reshape(block.shape[0], c, r, s, m)
+            pooled = torch.cat((x.mean(dim=3), x.std(dim=3, unbiased=False)), dim=3)  # population std: 0 for singleton s
+            out_chunks.append(pooled.reshape(block.shape[0], c * r * 2 * m))
+            off += size
+        out = torch.cat(out_chunks, dim=-1) if self.tau_pool == "mean_std" else block
+        if self.training and self.band_mask_prob > 0.0 and torch.rand((), device=out.device) < self.band_mask_prob:
+            mask = torch.ones(out.shape[1], device=out.device)
+            off = 0
+            for spec in (self.layout_specs.get(name) or []):
+                c, r, s, m = spec
+                step = c * (2 if self.tau_pool == "mean_std" else s) * m
+                if r > 1:  # TF blocks: zero one random contiguous band of rows
+                    width = max(1, r // 4)
+                    lo = int(torch.randint(0, max(1, r - width + 1), ()))
+                    for row in range(lo, min(r, lo + width)):
+                        mask[off + row * step: off + (row + 1) * step] = 0.0
+                off += r * step
+            out = out * mask
+        return out
 
 
 class Model(nn.Module):
@@ -1057,12 +1132,24 @@ class Model(nn.Module):
 
         gate_arch = getattr(args, "gate_arch", "dense")
         descriptor_norm = getattr(args, "descriptor_norm", "view")
+        if self.readout_mode not in ("fine", "coarse", "anchored_ms"):
+            raise ValueError("readout_mode must be fine, coarse or anchored_ms")
+        self._anchored = self.readout_mode == "anchored_ms"
+        coarse_dims = None
+        if self._anchored:
+            with torch.no_grad():
+                probe = self._extract_coarse(torch.zeros(2, 4096, self.in_channels))
+            coarse_dims = {k: int(v.shape[1]) for k, v in probe.items()}
         self.classifier = FeatureGatedClassifier(
             self.feature_dims, self.classes,
             width_base=getattr(args, "width_base", 16),
             width_scale=getattr(args, "width_scale", 2),
             gate_mode=getattr(args, "gate_mode", "feature"),
             fusion=getattr(args, "fusion", "joint"),
+            coarse_dims=coarse_dims,
+            fine_droppath=float(getattr(args, "fine_droppath", 0.0)),
+            tau_pool=str(getattr(args, "tau_pool", "none")),
+            band_mask_prob=float(getattr(args, "band_mask_prob", 0.0)),
             gate_arch=gate_arch,
             gate_gain=float(getattr(args, "gate_gain", 0.85)),
             gate_temperature=float(getattr(args, "gate_temperature", 2.0)),
@@ -1122,7 +1209,7 @@ class Model(nn.Module):
                 value = self._analytic_envelope(signal)
             else:
                 value = self.wf(signal)
-            if self.readout_mode == "fine":
+            if self.readout_mode in ("fine", "anchored_ms"):
                 features[name] = multiscale_waveform_features(value, self.bins, self.eps)
             else:
                 centered = value - value.mean(-1, keepdim=True)
@@ -1137,12 +1224,23 @@ class Model(nn.Module):
                                                     self.coarse_groups[name])
         return OrderedDict((name, features[name]) for name in self.active_views)
 
+    def _extract_coarse(self, x: Tensor) -> OrderedDict:
+        """Coarse descriptors per view (the v6.1 coarse extraction, always available)."""
+        saved = self.readout_mode
+        object.__setattr__(self, "readout_mode", "coarse")
+        try:
+            return self.extract_features(x)
+        finally:
+            object.__setattr__(self, "readout_mode", saved)
+
     def forward(self, x: Tensor, data_id=None, task_id=None) -> Tensor:
-        return self.classifier(self.extract_features(x))
+        coarse = self._extract_coarse(x) if self._anchored else None
+        return self.classifier(self.extract_features(x), coarse_features=coarse)
 
     def forward_details(self, x: Tensor) -> dict:
         features = self.extract_features(x)
-        return {**self.classifier.forward_details(features), "features": features}
+        coarse = self._extract_coarse(x) if self._anchored else None
+        return {**self.classifier.forward_details(features, coarse_features=coarse), "features": features}
 
     def descriptor_names(self) -> OrderedDict:
         return descriptor_names(self.in_channels, self.readout_mode, self.bins, active_views=self.active_views)
