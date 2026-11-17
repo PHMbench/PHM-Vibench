@@ -808,6 +808,8 @@ class FeatureGatedClassifier(nn.Module):
         fine_droppath: float = 0.0,
         tau_pool: str = "none",
         band_mask_prob: float = 0.0,
+        view_droppath: Mapping[str, float] | None = None,
+        tf_band_pool: int = 0,
     ):
         super().__init__()
         if type(classes) is not int or classes < 2 or not feature_dims:
@@ -859,6 +861,11 @@ class FeatureGatedClassifier(nn.Module):
         # same RNG seed, joint modes start from identical encoder/head weights.
         d_min = min(self.feature_dims.values())
         self.coarse_dims = dict(coarse_dims) if coarse_dims else {}
+        self.view_droppath = {k: float(v) for k, v in (view_droppath or {}).items()}
+        self.tf_band_pool = int(tf_band_pool)
+        for vn, dp in self.view_droppath.items():
+            if vn not in feature_dims or not (0.0 <= dp < 1.0):
+                raise ValueError(f"invalid view_droppath entry: {vn}->{dp}")
         self.fine_droppath = float(fine_droppath)
         self.tau_pool = tau_pool
         self.band_mask_prob = float(band_mask_prob)
@@ -880,6 +887,25 @@ class FeatureGatedClassifier(nn.Module):
             enc_input = {n: sum(pooled_dim(b) for b in self.layout_specs[n]) for n in self.feature_dims}
         else:
             enc_input = dict(self.feature_dims)
+        self._band_geometry = {}
+        if self.tf_band_pool > 0:
+            for n in self.feature_dims:
+                specs = self.layout_specs.get(n, [])
+                if not specs or all(r <= 1 for c, r, s, m in specs):
+                    self._band_geometry[n] = None
+                    continue
+                max_r = max(rr for _, rr, _, _ in specs)
+                bands = min(self.tf_band_pool, max_r)
+                # log-spaced band edges across the row index (0..r-1 mapped to log-freq)
+                edges = [int(round(((i / bands) ** 1.0) * max_r)) for i in range(bands + 1)]
+                slices = [(edges[i], max(edges[i] + 1, edges[i + 1])) for i in range(bands) if edges[i] < max_r]
+                self._band_geometry[n] = slices
+                # recompute enc_input for this view with banded r
+                total = 0
+                for (c, rr, s, m) in specs:
+                    ss = 2 if self.tau_pool == "mean_std" else s
+                    total += c * len(slices) * ss * m if rr > 1 else c * rr * ss * m
+                enc_input[n] = total
 
         def enc(dim):
             return nn.Sequential(
@@ -982,8 +1008,15 @@ class FeatureGatedClassifier(nn.Module):
         if feature_mask is not None:
             modulated = modulated * feature_mask
         pieces = modulated.split(tuple(self.feature_dims.values()), dim=-1)
-        embeddings = OrderedDict((name, self.encoders[name](self._fine_transform(block, name)))
-                                 for name, block in zip(self.feature_dims, pieces))
+        embeddings = OrderedDict()
+        for name, block in zip(self.feature_dims, pieces):
+            e = self.encoders[name](self._fine_transform(block, name))
+            dp = self.view_droppath.get(name, 0.0)
+            if self.training and dp > 0.0:
+                keep = 1.0 - dp
+                m = (torch.rand(e.shape[0], 1, device=e.device) < keep)
+                e = e * m / keep
+            embeddings[name] = e
         if coarse_features is not None:
             if not self.coarse_dims:
                 raise ValueError("coarse features supplied but classifier built without coarse_dims")
@@ -1032,6 +1065,21 @@ class FeatureGatedClassifier(nn.Module):
             out_chunks.append(pooled.reshape(block.shape[0], c * r * 2 * m))
             off += size
         out = torch.cat(out_chunks, dim=-1) if self.tau_pool == "mean_std" else block
+        bands = self._band_geometry.get(name) if self.tf_band_pool > 0 else None
+        if bands is not None:
+            specs = self.layout_specs.get(name, [])
+            chunks, off = [], 0
+            for (c, r, s, m) in specs:
+                ss = 2 if self.tau_pool == "mean_std" else s
+                size = c * r * ss * m
+                if r > 1:
+                    x = out[:, off:off + size].reshape(out.shape[0], c, r, ss, m)
+                    pooled = torch.stack([x[:, :, lo:hi].mean(dim=2) for lo, hi in bands], dim=2)
+                    chunks.append(pooled.reshape(out.shape[0], -1))
+                else:
+                    chunks.append(out[:, off:off + size])
+                off += size
+            out = torch.cat(chunks, dim=-1)
         if self.training and self.band_mask_prob > 0.0 and torch.rand((), device=out.device) < self.band_mask_prob:
             mask = torch.ones(out.shape[1], device=out.device)
             off = 0
@@ -1150,6 +1198,8 @@ class Model(nn.Module):
             fine_droppath=float(getattr(args, "fine_droppath", 0.0)),
             tau_pool=str(getattr(args, "tau_pool", "none")),
             band_mask_prob=float(getattr(args, "band_mask_prob", 0.0)),
+            view_droppath=dict(getattr(args, "view_droppath", {}) or {}),
+            tf_band_pool=int(getattr(args, "tf_band_pool", 0)),
             gate_arch=gate_arch,
             gate_gain=float(getattr(args, "gate_gain", 0.85)),
             gate_temperature=float(getattr(args, "gate_temperature", 2.0)),
