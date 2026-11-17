@@ -864,8 +864,10 @@ class FeatureGatedClassifier(nn.Module):
         self.view_droppath = {k: float(v) for k, v in (view_droppath or {}).items()}
         self.tf_band_pool = int(tf_band_pool)
         for vn, dp in self.view_droppath.items():
-            if vn not in feature_dims or not (0.0 <= dp < 1.0):
+            if not (0.0 <= dp < 1.0):
                 raise ValueError(f"invalid view_droppath entry: {vn}->{dp}")
+            # Entries for inactive views (e.g. TF views in the base arm) are silently
+            # ignored: those views produce no features and cannot be dropped.
         self.fine_droppath = float(fine_droppath)
         self.tau_pool = tau_pool
         self.band_mask_prob = float(band_mask_prob)
