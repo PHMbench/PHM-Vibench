@@ -810,6 +810,11 @@ class FeatureGatedClassifier(nn.Module):
         band_mask_prob: float = 0.0,
         view_droppath: Mapping[str, float] | None = None,
         tf_band_pool: int = 0,
+        loss_gated_droppath: bool = False,
+        view_drop_pmax: float = 0.0,
+        view_drop_tau: float = 0.04,
+        base_anchor: bool = False,
+        freq_pool_kernel: int = 0,
     ):
         super().__init__()
         if type(classes) is not int or classes < 2 or not feature_dims:
@@ -863,6 +868,13 @@ class FeatureGatedClassifier(nn.Module):
         self.coarse_dims = dict(coarse_dims) if coarse_dims else {}
         self.view_droppath = {k: float(v) for k, v in (view_droppath or {}).items()}
         self.tf_band_pool = int(tf_band_pool)
+        self.loss_gated = bool(loss_gated_droppath)
+        self.view_drop_pmax = float(view_drop_pmax)
+        self.view_drop_tau = float(view_drop_tau)
+        self.base_anchor = bool(base_anchor)
+        self.freq_pool_kernel = int(freq_pool_kernel)
+        # Loss-EMA buffer for self-paced DropPath (softmax entropy as CE surrogate)
+        self.register_buffer("loss_ema", torch.tensor(1.0))
         for vn, dp in self.view_droppath.items():
             if not (0.0 <= dp < 1.0):
                 raise ValueError(f"invalid view_droppath entry: {vn}->{dp}")
@@ -925,8 +937,20 @@ class FeatureGatedClassifier(nn.Module):
         self.coarse_encoders = nn.ModuleDict({name: enc(dim) for name, dim in self.coarse_dims.items()})
         head_in = J * e * (2 if self.coarse_dims else 1)
         if fusion == "joint":
-            self.head = nn.Sequential(nn.Linear(head_in, 4 * e), nn.GELU(),
-                                      nn.Linear(4 * e, 2 * e), nn.GELU(), nn.Linear(2 * e, classes))
+            if self.base_anchor:
+                base_views = [n for n in self.feature_dims if n in ("identity", "hilbert", "wavefilter")]
+                base_e = len(base_views) * e
+                self.head_base = nn.Sequential(nn.Linear(base_e, 2 * e), nn.GELU(),
+                                               nn.Linear(2 * e, classes))
+                self.head_joint = nn.Sequential(nn.Linear(head_in, 4 * e), nn.GELU(),
+                                                nn.Linear(4 * e, 2 * e), nn.GELU(),
+                                                nn.Linear(2 * e, classes))
+                nn.init.zeros_(self.head_joint[-1].weight)
+                nn.init.zeros_(self.head_joint[-1].bias)
+                self.head = self.head_joint  # alias for parameter counting
+            else:
+                self.head = nn.Sequential(nn.Linear(head_in, 4 * e), nn.GELU(),
+                                          nn.Linear(4 * e, 2 * e), nn.GELU(), nn.Linear(2 * e, classes))
         else:
             joint_params = (J * e + 1) * (4 * e) + (4 * e + 1) * (2 * e) + (2 * e + 1) * classes
             per_view_constant = 2 * e + (2 * e + 1) * classes
@@ -1015,6 +1039,12 @@ class FeatureGatedClassifier(nn.Module):
             e = self.encoders[name](self._fine_transform(block, name))
             dp = self.view_droppath.get(name, 0.0)
             if self.training and dp > 0.0:
+                if self.loss_gated and self.view_drop_pmax > 0.0:
+                    # Self-paced: p_eff = pmax * exp(-L_ema / tau); L_ema is the
+                    # running mean of softmax entropy (CE surrogate, no labels needed).
+                    # Saturated (L_ema≈0) → p_eff≈pmax; learning (L_ema>>tau) → p_eff≈0.
+                    p_eff = self.view_drop_pmax * torch.exp(-self.loss_ema / self.view_drop_tau)
+                    dp = min(float(p_eff), 0.95)
                 keep = 1.0 - dp
                 m = (torch.rand(e.shape[0], 1, device=e.device) < keep)
                 e = e * m / keep
@@ -1035,12 +1065,24 @@ class FeatureGatedClassifier(nn.Module):
             joint_emb = torch.cat((fine_emb, torch.cat(cemb, dim=-1)), dim=-1) if cemb else fine_emb
             if self.head_input_norm:
                 joint_emb = F.layer_norm(joint_emb, (joint_emb.shape[-1],), eps=1e-5)
-            logits = self.head(joint_emb)
+            if self.base_anchor:
+                base_names = [n for n in self.feature_dims if n in ("identity", "hilbert", "wavefilter")]
+                base_cat = torch.cat([embeddings[n] for n in base_names if n in embeddings], dim=-1)
+                logits = (self.head_base(F.layer_norm(base_cat, (base_cat.shape[-1],), eps=1e-5))
+                          + self.head_joint(joint_emb))
+            else:
+                logits = self.head(joint_emb)
         else:
             logits = torch.stack([
                 self.heads[name](F.layer_norm(h, (h.shape[-1],), eps=1e-5) if self.head_input_norm else h)
                 for name, h in embeddings.items()
             ]).sum(0)
+        if self.training and self.loss_gated:
+            # Update EMA of softmax entropy as CE-loss surrogate
+            with torch.no_grad():
+                probs = F.softmax(logits.detach(), dim=-1)
+                entropy = -(probs * torch.log(probs + 1e-8)).sum(-1).mean()
+                self.loss_ema.mul_(0.95).add_(entropy * 0.05)
         return {"logits": logits, "weights": weights,
                 "modulated_features": modulated, "embeddings": embeddings}
 
@@ -1067,6 +1109,24 @@ class FeatureGatedClassifier(nn.Module):
             out_chunks.append(pooled.reshape(block.shape[0], c * r * 2 * m))
             off += size
         out = torch.cat(out_chunks, dim=-1) if self.tau_pool == "mean_std" else block
+        # Frequency shift tolerance: local avg pool along r axis (kernel k, stride 1)
+        if self.freq_pool_kernel > 1:
+            specs = self.layout_specs.get(name) if self.layout_specs else None
+            if specs:
+                chunks, off = [], 0
+                ss = 2 if self.tau_pool == "mean_std" else None
+                for (c, r, s, m) in specs:
+                    size = c * r * (ss or s) * m
+                    k = min(self.freq_pool_kernel, r) if r > 1 else 0
+                    if k >= 2:  # only pool when kernel fits
+                        x = block[:, off:off + size].reshape(block.shape[0], c, r, (ss or s), m)
+                        x = F.avg_pool3d(x.permute(0, 1, 3, 4, 2), kernel_size=(1, 1, k),
+                                         stride=1, padding=(0, 0, k // 2)).permute(0, 1, 4, 2, 3)
+                        chunks.append(x.reshape(block.shape[0], -1))
+                    else:
+                        chunks.append(block[:, off:off + size])
+                    off += size
+                block = torch.cat(chunks, dim=-1)
         bands = self._band_geometry.get(name) if self.tf_band_pool > 0 else None
         if bands is not None:
             specs = self.layout_specs.get(name, [])
@@ -1202,6 +1262,11 @@ class Model(nn.Module):
             band_mask_prob=float(getattr(args, "band_mask_prob", 0.0)),
             view_droppath=dict(getattr(args, "view_droppath", {}) or {}),
             tf_band_pool=int(getattr(args, "tf_band_pool", 0)),
+            loss_gated_droppath=bool(getattr(args, "loss_gated_droppath", False)),
+            view_drop_pmax=float(getattr(args, "view_drop_pmax", 0.0)),
+            view_drop_tau=float(getattr(args, "view_drop_tau", 0.04)),
+            base_anchor=bool(getattr(args, "base_anchor", False)),
+            freq_pool_kernel=int(getattr(args, "freq_pool_kernel", 0)),
             gate_arch=gate_arch,
             gate_gain=float(getattr(args, "gate_gain", 0.85)),
             gate_temperature=float(getattr(args, "gate_temperature", 2.0)),
