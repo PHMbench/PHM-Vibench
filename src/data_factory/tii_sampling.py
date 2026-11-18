@@ -65,6 +65,82 @@ class SourceRounds(Dataset):
         return result
 
 
+def prepare_projected_dataset(dataset):
+    """Index flattened projected windows in the historical per-source order."""
+    by_source, indices = {}, {}
+    global_index = 0
+    for item in dataset.dataset_dict.values():
+        role_sources, = item.collections.values()
+        (source, windows), = role_sources.items()
+        by_source.setdefault(source, []).append((item, windows))
+        item.source_offset = len(indices.setdefault(source, []))
+        indices[source].extend(range(global_index, global_index + len(item)))
+        global_index += len(item)
+    dataset.sources, dataset.source_indices = {}, indices
+    for source, items in by_source.items():
+        result = dataset.sources[source] = {}
+        for key in items[0][1]:
+            if torch.is_tensor(items[0][1][key]):
+                # Release each field's original per-file tensors before allocating
+                # the next aggregated field, limiting transient duplicate storage.
+                result[key] = torch.cat([windows[key] for _, windows in items])
+                for item, windows in items:
+                    start = item.source_offset
+                    windows[key] = result[key][start:start + len(item)]
+            else:
+                result[key] = [value for _, windows in items for value in windows[key]]
+
+
+class SourceBatchSampler:
+    """Map the existing joint source schedule onto global window indices."""
+    def __init__(self, dataset, args_data, mode):
+        self.dataset, self.args_data, self.mode = dataset, args_data, mode
+        if mode == 'train':
+            self.rounds = SourceRounds(dataset.sources, rounds=args_data.rounds,
+                batch_size=args_data.source_batch_size, seed=args_data.seed)
+        elif mode != 'val':
+            raise ValueError(f'unsupported TII sampler mode: {mode}')
+
+    def __iter__(self):
+        if self.mode == 'train':
+            for round_index in range(len(self.rounds)):
+                selected = self.rounds[round_index]
+                yield [self.dataset.source_indices[source][index]
+                       for source in sorted(selected)
+                       for index in selected[source]['window_index']]
+        else:
+            for indices in self.dataset.source_indices.values():
+                for start in range(0, len(indices), self.args_data.source_batch_size):
+                    yield indices[start:start + self.args_data.source_batch_size]
+
+    def __len__(self):
+        if self.mode == 'train':
+            return len(self.rounds)
+        size = self.args_data.source_batch_size
+        return sum((len(indices) + size - 1) // size
+                   for indices in self.dataset.source_indices.values())
+
+
+def collate_source_windows(samples, *, mode):
+    """Retain the source task's list identities and tensor batch format."""
+    grouped = {}
+    for sample in samples:
+        grouped.setdefault(sample['source'], []).append(sample)
+    if mode == 'val' and len(grouped) != 1:
+        raise ValueError('validation batch must contain exactly one source')
+    result = {}
+    for source, rows in grouped.items():
+        batch = {key: torch.stack([row[key] for row in rows])
+                 if torch.is_tensor(rows[0][key]) else [row[key] for row in rows]
+                 for key in rows[0] if key != 'source'}
+        if mode == 'val':
+            batch.pop('window_index')
+            batch['source'] = source
+            return batch
+        result[source] = batch
+    return result
+
+
 def fit_source_rms(sources: dict) -> float:
     """Equal dataset/group/window mean square, without fitted centering.
 

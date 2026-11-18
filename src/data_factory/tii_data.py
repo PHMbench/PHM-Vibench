@@ -7,11 +7,12 @@ import tempfile
 
 import h5py
 import pandas as pd
-from torch.utils.data import DataLoader
+from .H5DataDict import H5DataDict
+from .splitting import SplitResult
 
 from .data_utils import MetadataAccessor, read_metadata_table
 from .dataset_task.DG.tii_joint_dataset import TII_projected_dataset
-from .tii_sampling import SourceRounds, fit_source_rms, make_episode
+from .tii_sampling import make_episode
 from src.utils.identifiers import validate_identifiers
 from src.utils.label_ontology import validate_metadata_label_ontology
 
@@ -26,7 +27,6 @@ def initialize_tii_data(factory, args_data, args_task):
     if args_data.seed != args_task.sampling_seed:
         raise ValueError('sampling seed must agree between Data and Task')
     root = Path(args_data.data_dir)
-    factory.metadata = factory._init_metadata(args_data)
     selected = factory.metadata.df[factory.metadata.df.Dataset_id.isin(source_ids)].copy()
     if set(selected.Dataset_id) != set(source_ids):
         raise ValueError('metadata does not contain every declared source')
@@ -81,21 +81,21 @@ def initialize_tii_data(factory, args_data, args_task):
                 raise ValueError(f'{name}: selected IDs absent from H5: {missing}')
         (scratch / path.name).symlink_to(path.resolve())
     factory.target_metadata = MetadataAccessor(selected, key_column='Id')
-    dataset = TII_projected_dataset.from_inventory(
-        selected, records, args_data, scratch, natural,
-        ('source_train', 'source_val'), source_ids)
-    factory.source_rms = fit_source_rms(dataset.collections['source_train'])
-    factory.window_inventory = dataset.window_inventory
-    factory.train_dataset = SourceRounds(dataset.collections['source_train'], rounds=args_data.rounds,
-        batch_size=args_data.source_batch_size, seed=args_data.seed)
-    # Validation visits the complete predeclared window inventory once, with
-    # homogeneous local-label batches; Task aggregates group means after all batches.
-    factory.val_dataset = dataset.validation_batches(args_data.source_batch_size)
-    factory.test_dataset = None
-    factory.train_loader = DataLoader(factory.train_dataset, batch_size=None, num_workers=0)
-    factory.val_loader = DataLoader(factory.val_dataset, batch_size=None, num_workers=0)
-    factory.test_loader = None
-    factory.data = None
+    factory.target_metadata.tii_records = records
+    # Preserve the legacy projection order: Name order, then metadata row order.
+    ordered = pd.concat([rows for _, rows in selected.groupby('Name')])
+    roles = records.set_index('Id').role
+    factory.split_result = SplitResult(
+        train_ids=tuple(fid for fid in ordered.Id if roles.loc[fid] == 'source_train'),
+        val_ids=tuple(fid for fid in ordered.Id if roles.loc[fid] == 'source_val'),
+        test_ids=(), strategy='tii_inventory')
+    factory.tii_ordered_ids = list(ordered.Id)
+    names_by_id = selected.set_index('Id').Name.to_dict()
+    class SourceRecords:
+        def __getitem__(self, file_id):
+            with H5DataDict(str(scratch / f'{names_by_id[file_id]}.h5')) as reader:
+                return reader[file_id]
+    return SourceRecords()
 
 
 def load_tii_target_data(args_data, metadata_file, record_inventory, *, target_dataset_id,

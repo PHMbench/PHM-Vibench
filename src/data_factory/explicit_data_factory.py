@@ -224,12 +224,7 @@ class ExplicitDataFactory(data_factory):
         if not isinstance(load_test, bool):
             raise TypeError("data.load_test must be a boolean")
         if (args_task.type, args_task.name) == ('DG', 'tii_joint'):
-            from .tii_data import initialize_tii_data
-            self.args_data, self.args_task = args_data, args_task
-            initialize_tii_data(self, args_data, args_task)
-            counts = require_nonempty_dataloaders(self, args_task, args_data, splits=('train', 'val'))
-            print(f"[SUCCESS] TII source loaders: {format_loader_summary(counts)}")
-            return
+            load_test = False
         super().__init__(args_data, args_task)
         counts = require_nonempty_dataloaders(
             self,
@@ -291,6 +286,10 @@ class ExplicitDataFactory(data_factory):
         intentionally unchanged.
         """
 
+        task = getattr(self, 'args_task', None)
+        if (getattr(task, 'type', None), getattr(task, 'name', None)) == ('DG', 'tii_joint'):
+            from .tii_data import initialize_tii_data
+            return initialize_tii_data(self, args_data, task)
         if use_cache is None:
             use_cache = getattr(args_data, "use_cache", False)
         if not isinstance(use_cache, bool):
@@ -538,7 +537,8 @@ class ExplicitDataFactory(data_factory):
         train_dataset = {}
         val_dataset = {}
         test_dataset = {}
-        load_test = getattr(self.args_data, "load_test", True)
+        is_tii = (task_type, task_name) == ('DG', 'tii_joint')
+        load_test = getattr(self.args_data, "load_test", True) and not is_tii
 
         print(
             "Initializing datasets with explicit adapter "
@@ -594,11 +594,21 @@ class ExplicitDataFactory(data_factory):
             self.split_summary["test_classes_seen_in_train"] = None
         print(f"[DATA SPLIT] {_format_split_summary(self.split_summary)}")
 
-        return (
-            IdIncludedDataset(train_dataset, self.target_metadata),
-            IdIncludedDataset(val_dataset, self.target_metadata),
-            IdIncludedDataset(test_dataset, self.target_metadata) if load_test else None,
-        )
+        train = IdIncludedDataset(train_dataset, self.target_metadata)
+        val = IdIncludedDataset(val_dataset, self.target_metadata)
+        if is_tii:
+            from .tii_sampling import fit_source_rms, prepare_projected_dataset
+            prepare_projected_dataset(train)
+            prepare_projected_dataset(val)
+            expected = set(self.args_task.source_system_ids)
+            if set(train.sources) != expected or set(val.sources) != expected:
+                raise ValueError('every declared dataset needs windows in every requested role')
+            self.source_rms = fit_source_rms(train.sources)
+            datasets = {**train_dataset, **val_dataset}
+            self.window_inventory = [window for fid in self.tii_ordered_ids
+                                     for window in datasets[fid].window_inventory]
+        return (train, val,
+                IdIncludedDataset(test_dataset, self.target_metadata) if load_test else None)
 
 
 __all__ = ["ExplicitDataFactory"]

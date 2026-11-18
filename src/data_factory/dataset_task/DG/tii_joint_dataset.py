@@ -14,6 +14,7 @@ configurations rely on for bitwise reproduction.
 """
 from __future__ import annotations
 
+from contextlib import nullcontext
 from numbers import Real
 from pathlib import Path
 
@@ -36,12 +37,39 @@ class TII_projected_dataset(Dataset):
     projection-windowing implementation.
     """
 
-    def __init__(self):
+    def __init__(self, data=None, metadata=None, args_data=None, args_task=None, mode=None):
         self.collections: dict = {}
         self.window_inventory: list[dict] = []
+        self.source_offset = 0
+        if data is not None:
+            fid, = data
+            selected = metadata.df[metadata.df.Id == fid]
+            records = metadata.tii_records
+            records = records[records.Id == fid]
+            role = {'train': 'source_train', 'val': 'source_val'}[mode]
+            projected = self._project_records(
+                selected, records, args_data, None,
+                args_data.evidence_kind == 'natural_acquisition', (role,),
+                [selected.Dataset_id.iloc[0]], lambda name: nullcontext(data))
+            self.collections = projected.collections
+            self.window_inventory = projected.window_inventory
+            self.window_intervals = [(row['window_start'], row['window_end'])
+                                     for row in self.window_inventory]
 
     def __len__(self) -> int:
-        return sum(len(windows['y']) for windows in self.collections.values())
+        return sum(len(windows['y']) for sources in self.collections.values()
+                   for windows in sources.values())
+
+    def __getitem__(self, index):
+        if index < 0 or index >= len(self):
+            raise IndexError(index)
+        for sources in self.collections.values():
+            for source, windows in sources.items():
+                if index < len(windows['y']):
+                    return {**{key: value[index] for key, value in windows.items()},
+                            'source': source, 'window_index': self.source_offset + index}
+                index -= len(windows['y'])
+        raise IndexError(index)
 
     @classmethod
     def _project_records(cls, selected, records, args_data, scratch, natural,
@@ -69,7 +97,8 @@ class TII_projected_dataset(Dataset):
                     required_basis = 'documented_response' if natural else 'tensor_fixture'
                     if spec['support_basis'] != required_basis:
                         raise ValueError('support basis does not match declared evidence kind')
-                    signal = torch.from_numpy(reader[fid])
+                    raw = reader[str(fid)][:] if isinstance(reader, h5py.File) else reader[fid]
+                    signal = torch.from_numpy(raw)
                     if signal.ndim == 3 and signal.shape[-1] == 1:
                         signal = signal[..., 0]
                     if signal.ndim != 2:
