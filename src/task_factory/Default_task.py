@@ -391,11 +391,22 @@ class Default_task(pl.LightningModule):
         # phi/gate/routers at zero). This is the factory's first param-group
         # path; every other configuration takes the historical branches below.
         encoder_weight_decay = float(getattr(self.args_task, "encoder_weight_decay", 0.0) or 0.0)
-        groups_fn = getattr(self.network, "weight_decay_groups", None)
-        if encoder_weight_decay > 0.0:
+        f1_star = getattr(self.network, "enable_f1_star", False)
+        ext_weight_decay = float(getattr(self.args_task, "v72_ext_weight_decay", 0.01 if f1_star else 0.0))
+        if f1_star:
+            if optimizer_name != "adamw" or ext_weight_decay != 0.01 or encoder_weight_decay or weight_decay:
+                raise ValueError("F1* requires AdamW with v72_ext_weight_decay=0.01 and other decay disabled.")
+            groups = self.network.v72_extension_weight_decay_groups(ext_weight_decay)
+        elif ext_weight_decay != 0.0:
+            raise ValueError("v72_ext_weight_decay requires an F1* model.")
+        elif encoder_weight_decay > 0.0:
+            groups_fn = getattr(self.network, "weight_decay_groups", None)
             if optimizer_name != "adamw" or not callable(groups_fn):
                 raise ValueError("encoder_weight_decay requires AdamW and model parameter groups")
             groups = groups_fn(encoder_weight_decay)
+        else:
+            groups = None
+        if groups is not None:
             grouped = [id(p) for group in groups for p in group["params"]]
             if len(grouped) != len(set(grouped)) or set(grouped) != {id(p) for p in self.parameters()}:
                 raise ValueError("Selective weight decay groups must partition the Task parameters")

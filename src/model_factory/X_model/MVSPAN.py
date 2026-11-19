@@ -1200,6 +1200,7 @@ class FeatureGatedClassifier(nn.Module):
         if self.mospe_views:
             self.mospe_route = nn.ModuleDict({name: ExpertRouter() for name in self.mospe_views})
             self.register_buffer("route_entropy", torch.zeros(len(self.mospe_views)))
+        self.extension_views = nn.ModuleDict()
 
     def prepare_features(self, features: Mapping[str, Tensor]) -> Tensor:
         """Normalize named descriptors before gating; no target-fitted state."""
@@ -1232,15 +1233,20 @@ class FeatureGatedClassifier(nn.Module):
                                 frozen_weights: Tensor | None = None,
                                 coarse_features: Mapping[str, Tensor] | None = None,
                                 mospe_variants: Mapping[str, Sequence[Tensor]] | None = None,
-                                mospe_summaries: Mapping[str, Tensor] | None = None) -> dict:
+                                mospe_summaries: Mapping[str, Tensor] | None = None,
+                                extension_features: Mapping[str, Tensor] | None = None) -> dict:
         """Intervene on normalized descriptors of a fixed predictor.
 
         MoSPE variants are routed on the calibrated primary path only: expert
         blocks reuse the SAME per-view additive calibration weights as their
         primary (single-factor cleanliness) and the SHARED view encoder; the
         pre-normalization energy/kurtosis summaries drive a soft router.
-        Interventions (feature_mask/frozen_weights) apply to the primary path.
+        Historical MoSPE interventions apply to its primary path. F1* replay
+        explicitly supplies the same raw extension descriptors as full forward.
         """
+        extension_features = {} if extension_features is None else extension_features
+        if extension_features.keys() != self.extension_views.keys():
+            raise ValueError("F1* replay requires the raw extension descriptors for every active extension view.")
         if u.ndim != 2 or u.shape[1] != self.dimension or not torch.isfinite(u).all():
             raise ValueError(f"Expected finite normalized B,{self.dimension} features.")
         for name, mask in (("feature_mask", feature_mask), ("conditioning_mask", conditioning_mask)):
@@ -1268,8 +1274,28 @@ class FeatureGatedClassifier(nn.Module):
             offsets[name] = off
             off += dimension
         route_index = {name: i for i, name in enumerate(self.mospe_views)}
+        extension_normalized, extension_pre_mask, extension_residuals, extension_band_masks = {}, {}, {}, {}
         for name, block in zip(self.feature_dims, pieces):
-            e = self.encoders[name](self._fine_transform(block, name))
+            if name in self.extension_views:
+                fine, band_mask = self._fine_transform(block, name, return_band_mask=True)
+                extension = self.extension_views[name]
+                sl = slice(offsets[name], offsets[name] + self.feature_dims[name])
+                raw = extension_features[name]
+                if raw.shape != (u.shape[0], extension.k_ext, self.feature_dims[name]) or raw.device != u.device:
+                    raise ValueError(f"{name}: extension descriptors must match the batch and native view layout.")
+                normalized = extension.normalize(raw)
+                w_j = weights[:, None, sl]
+                calibrated = (normalized + (w_j - 1)
+                              if self.gate_mode == "additive_control" else normalized * w_j)
+                direct_mask = None if feature_mask is None else feature_mask[..., sl].reshape(-1, block.shape[-1])
+                residual = extension(calibrated, feature_mask=direct_mask, band_mask=band_mask)
+                e = self.encoders[name](fine) + residual
+                extension_normalized[name] = normalized
+                extension_pre_mask[name] = calibrated
+                extension_residuals[name] = residual
+                extension_band_masks[name] = band_mask
+            else:
+                e = self.encoders[name](self._fine_transform(block, name))
             if (name in route_index and mospe_variants is not None and name in mospe_variants
                     and mospe_summaries is not None and name in mospe_summaries):
                 dimension = self.feature_dims[name]
@@ -1332,25 +1358,31 @@ class FeatureGatedClassifier(nn.Module):
                 probs = F.softmax(logits.detach(), dim=-1)
                 entropy = -(probs * torch.log(probs + 1e-8)).sum(-1).mean()
                 self.loss_ema.mul_(0.95).add_(entropy * 0.05)
-        return {"logits": logits, "weights": weights,
-                "modulated_features": modulated, "embeddings": embeddings}
+        result = {"logits": logits, "weights": weights,
+                  "modulated_features": modulated, "embeddings": embeddings}
+        if self.extension_views:
+            result.update(extension_normalized=extension_normalized, extension_pre_mask=extension_pre_mask,
+                          extension_residuals=extension_residuals, extension_band_masks=extension_band_masks)
+        return result
 
     def forward(self, features: Mapping[str, Tensor], coarse_features: Mapping[str, Tensor] | None = None, *,
                 mospe_variants: Mapping[str, Sequence[Tensor]] | None = None,
-                mospe_summaries: Mapping[str, Tensor] | None = None) -> Tensor:
+                mospe_summaries: Mapping[str, Tensor] | None = None,
+                extension_features: Mapping[str, Tensor] | None = None) -> Tensor:
         return self.forward_from_normalized(self.prepare_features(features), coarse_features=coarse_features,
-                                            mospe_variants=mospe_variants,
-                                            mospe_summaries=mospe_summaries)["logits"]
+                                            mospe_variants=mospe_variants, mospe_summaries=mospe_summaries,
+                                            extension_features=extension_features)["logits"]
 
     def forward_details(self, features: Mapping[str, Tensor], coarse_features: Mapping[str, Tensor] | None = None, *,
                         mospe_variants: Mapping[str, Sequence[Tensor]] | None = None,
-                        mospe_summaries: Mapping[str, Tensor] | None = None) -> dict:
+                        mospe_summaries: Mapping[str, Tensor] | None = None,
+                        extension_features: Mapping[str, Tensor] | None = None) -> dict:
         u = self.prepare_features(features)
         return {**self.forward_from_normalized(u, coarse_features=coarse_features,
-                                               mospe_variants=mospe_variants,
-                                               mospe_summaries=mospe_summaries), "normalized_features": u}
+                                               mospe_variants=mospe_variants, mospe_summaries=mospe_summaries,
+                                               extension_features=extension_features), "normalized_features": u}
 
-    def _fine_transform(self, block: Tensor, name: str) -> Tensor:
+    def _fine_transform(self, block: Tensor, name: str, *, return_band_mask: bool = False):
         """Encoder-input transform on a calibrated fine block. The gate/calibration
         upstream consumed full-resolution u; only the encoder input is pooled/masked."""
         specs = self.layout_specs.get(name) if self.tau_pool == "mean_std" else None
@@ -1399,6 +1431,7 @@ class FeatureGatedClassifier(nn.Module):
                     chunks.append(out[:, off:off + size])
                 off += size
             out = torch.cat(chunks, dim=-1)
+        mask = None
         if self.training and self.band_mask_prob > 0.0 and torch.rand((), device=out.device) < self.band_mask_prob:
             mask = torch.ones(out.shape[1], device=out.device)
             off = 0
@@ -1412,7 +1445,7 @@ class FeatureGatedClassifier(nn.Module):
                         mask[off + row * step: off + (row + 1) * step] = 0.0
                 off += r * step
             out = out * mask
-        return out
+        return (out, mask) if return_band_mask else out
 
 
 class Model(nn.Module):
@@ -1597,6 +1630,38 @@ class Model(nn.Module):
             mospe_views=(self.mospe_views if self.mospe > 1 else ()),
             spec_conv=bool(getattr(args, "spec_conv", False)),
         )
+        self.enable_f1_star = bool(getattr(args, "enable_f1_star", False))
+        self.enable_f3_star = bool(getattr(args, "enable_f3_star", False))
+        self.extension_bank = None
+        if self.enable_f1_star or self.enable_f3_star:
+            if not self._anchored or self.classifier.tau_pool != "mean_std":
+                raise ValueError("MV-SPAN v7.2 features require anchored_ms and mean_std pooling.")
+            if self.mospe != 1 or self.sensor_phi or self.classifier.spec_conv:
+                raise ValueError("MV-SPAN v7.2 features require the shared anchor and the original fine encoder.")
+            if self.classifier.tf_band_pool or self.classifier.freq_pool_kernel > 1:
+                raise ValueError("MV-SPAN v7.2 features require the native fine frequency rows.")
+        # Install only after all baseline modules consume their original RNG draws.
+        if self.enable_f3_star:
+            from .v72_modules import SensorGroupedSpectralCoordEncoder
+
+            d_min = min(self.feature_dims.values())
+            with torch.random.fork_rng(devices=[]):
+                for name in ("stft_short", "stft_long"):
+                    if name in self.active_views:
+                        self.classifier.encoders[name] = SensorGroupedSpectralCoordEncoder(
+                            self.in_channels, self.classifier.embedding, d_min)
+        if self.enable_f1_star:
+            from .v72_modules import AnchorResidualViewModule, SubbandOperatorParamBank
+
+            if self.classifier.gate_arch != "aligned_st":
+                raise ValueError("F1* requires the native row-constant aligned_st calibration.")
+            k_ext = int(getattr(args, "f1_k_ext", 3))
+            with torch.random.fork_rng(devices=[]):
+                self.extension_bank = SubbandOperatorParamBank(self.active_views, specs, k_ext)
+                self.classifier.extension_views.update({
+                    name: AnchorResidualViewModule(self.layout_specs[name], k_ext, self.classifier.embedding)
+                    for name in self.extension_bank.views
+                })
 
     def _envelope_features(self, x: Tensor, *, carrier=None, modulation=None) -> Tensor:
         carrier = self.carrier if carrier is None else carrier
@@ -1712,21 +1777,46 @@ class Model(nn.Module):
         finally:
             object.__setattr__(self, "readout_mode", saved)
 
+    def extract_extension_features(self, x: Tensor) -> OrderedDict[str, Tensor]:
+        """Return live raw B,K,D descriptors in each active view's native layout."""
+        extensions = OrderedDict()
+        if self.extension_bank is None:
+            return extensions
+        signal = x.transpose(1, 2)
+        for name, operators in self.extension_bank.operators.items():
+            if name == "wavefilter":
+                values = [multiscale_waveform_features(op(signal), self.bins, self.eps) for op in operators]
+            elif name == "envelope":
+                values = [self._envelope_features(signal, carrier=op.carrier, modulation=op.modulation)
+                          for op in operators]
+            else:
+                values = [time_frequency_features(op.coefficients(x), self.bins, self.eps, self.log_floor,
+                                                  self.readout_mode, self.coarse_groups[name])
+                          for op in operators]
+            extensions[name] = torch.stack(values, dim=1)
+        return extensions
+
     def forward(self, x: Tensor, data_id=None, task_id=None) -> Tensor:
         coarse = self._extract_coarse(x) if self._anchored else None
         features = self.extract_features(x)
         return self.classifier(features, coarse_features=coarse,
                                mospe_variants=self._mospe_variants or None,
-                               mospe_summaries=self._mospe_summaries or None)
+                               mospe_summaries=self._mospe_summaries or None,
+                               extension_features=self.extract_extension_features(x))
 
     def forward_details(self, x: Tensor) -> dict:
         coarse = self._extract_coarse(x) if self._anchored else None
         features = self.extract_features(x)
+        extension_features = self.extract_extension_features(x)
         details = self.classifier.forward_details(
             features, coarse_features=coarse,
             mospe_variants=self._mospe_variants or None,
-            mospe_summaries=self._mospe_summaries or None)
-        return {**details, "features": features}
+            mospe_summaries=self._mospe_summaries or None,
+            extension_features=extension_features)
+        details["features"] = features
+        if self.extension_bank is not None:
+            details.update(coarse_features=coarse, extension_features=extension_features)
+        return details
 
     def frontend_coordinates(self) -> dict[str, Tensor]:
         """Effective physical coordinates of the active bounded operators."""
@@ -1758,7 +1848,7 @@ class Model(nn.Module):
         add_bands("envelope.modulation", self.modulation)
         for name, transform in self.transforms.items():
             add_transform(name, transform)
-        for name, expert in self.mospe_expert_ops.items():
+        def add_expert(name, expert):
             if isinstance(expert, BoundedWaveFilter):
                 coordinates[name] = expert.effective_parameters()
             elif hasattr(expert, "carrier"):
@@ -1766,6 +1856,13 @@ class Model(nn.Module):
                 add_bands(f"{name}.modulation", expert.modulation)
             else:
                 add_transform(name, expert)
+
+        for name, expert in self.mospe_expert_ops.items():
+            add_expert(name, expert)
+        if self.extension_bank is not None:
+            for view, operators in self.extension_bank.operators.items():
+                for index, operator in enumerate(operators):
+                    add_expert(f"extension.{view}.k{index}", operator)
         return coordinates
 
     def _sensor_phi_families(self) -> list[Tensor]:
@@ -1790,6 +1887,11 @@ class Model(nn.Module):
             term = deviation.square().mean()
             penalty = term if penalty is None else penalty + term
         return {"sensor_phi_anchor": self.sensor_phi_lambda * penalty}
+
+    def v72_extension_weight_decay_groups(self, weight_decay: float):
+        from .v72_modules import extension_weight_decay_groups
+
+        return extension_weight_decay_groups(self, self.classifier.extension_views, weight_decay)
 
     def weight_decay_groups(self, encoder_weight_decay: float):
         """Decay Linear weights in view encoders and classification heads.
