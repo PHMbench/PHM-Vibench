@@ -724,6 +724,33 @@ class _ScaledLinear(nn.Linear):
         return F.linear(input, self.weight * self.input_scale, self.bias)
 
 
+class _SpectralConvHead(nn.Module):
+    """Frequency-axis local conv first layer for pooled STFT descriptors.
+
+    Keeps every R frequency row (no band pooling): reshapes the calibrated
+    c->r->p->m flattened block to (B, C*P*M, R), applies two parallel k=3
+    convs (dilation 1 and 2, same padding, `mid` channels each), concatenates
+    and projects through a _ScaledLinear carrying the replaced dense layer's
+    input_scale so cross-view step-size balancing semantics are preserved.
+    First-layer parameters fall ~an order of magnitude below the dense Linear.
+    """
+    def __init__(self, c: int, r: int, p: int, m: int, two_e: int,
+                 input_scale: float, mid: int = 2) -> None:
+        super().__init__()
+        self.c, self.r, self.p, self.m = int(c), int(r), int(p), int(m)
+        in_channels = self.c * self.p * self.m
+        self.conv_d1 = nn.Conv1d(in_channels, mid, kernel_size=3, padding=1)
+        self.conv_d2 = nn.Conv1d(in_channels, mid, kernel_size=3, dilation=2, padding=2)
+        self.proj = _ScaledLinear(2 * mid * self.r, two_e, input_scale=input_scale)
+
+    def forward(self, x: Tensor) -> Tensor:
+        b = x.shape[0]
+        grid = x.view(b, self.c, self.r, self.p, self.m).permute(0, 1, 3, 4, 2)
+        lanes = grid.reshape(b, self.c * self.p * self.m, self.r)
+        z = torch.cat((self.conv_d1(lanes), self.conv_d2(lanes)), dim=1)
+        return self.proj(z.reshape(b, -1))
+
+
 class AlignedSpatiotemporalGate(nn.Module):
     """Spectral-contrast-preserving, leave-self-out spatiotemporal cross-view residual gate (v6.1).
 
@@ -993,6 +1020,7 @@ class FeatureGatedClassifier(nn.Module):
         base_anchor: bool = False,
         freq_pool_kernel: int = 0,
         mospe_views: Sequence[str] = (),
+        spec_conv: bool = False,
     ):
         super().__init__()
         if type(classes) is not int or classes < 2 or not feature_dims:
@@ -1060,6 +1088,7 @@ class FeatureGatedClassifier(nn.Module):
             # ignored: those views produce no features and cannot be dropped.
         self.fine_droppath = float(fine_droppath)
         self.tau_pool = tau_pool
+        self.spec_conv = bool(spec_conv)
         self.band_mask_prob = float(band_mask_prob)
         self.layout_specs = {k: list(v) for k, v in (layout_specs or {}).items()}
         if self.tau_pool not in ("none", "mean_std"):
@@ -1099,20 +1128,24 @@ class FeatureGatedClassifier(nn.Module):
                     total += c * len(slices) * ss * m if rr > 1 else c * rr * ss * m
                 enc_input[n] = total
 
-        def enc(dim):
-            return nn.Sequential(
-                nn.Linear(dim, 2 * e)
-                if encoder_input_scale == "none"
-                else _ScaledLinear(dim, 2 * e, input_scale=math.sqrt(d_min / dim)),
-                nn.GELU(),
-                nn.Linear(2 * e, e),
-                nn.GELU(),
-            )
+        def enc(name, dim, spectral):
+            first = (nn.Linear(dim, 2 * e)
+                     if encoder_input_scale == "none"
+                     else _ScaledLinear(dim, 2 * e, input_scale=math.sqrt(d_min / dim)))
+            if (spectral and self.spec_conv and name in ("stft_short", "stft_long")
+                    and self.tau_pool == "mean_std" and name in self.layout_specs):
+                c, r, s, m = self.layout_specs[name][0]
+                if c * r * 2 * m != dim:
+                    raise ValueError(f"{name}: pooled layout does not match encoder input dim.")
+                first = _SpectralConvHead(
+                    c, r, 2, m, 2 * e,
+                    input_scale=1.0 if encoder_input_scale == "none" else math.sqrt(d_min / dim))
+            return nn.Sequential(first, nn.GELU(), nn.Linear(2 * e, e), nn.GELU())
 
-        self.encoders = nn.ModuleDict({name: enc(d) for name, d in enc_input.items()})
+        self.encoders = nn.ModuleDict({name: enc(name, d, True) for name, d in enc_input.items()})
         self.coarse_normalizers = nn.ModuleDict(
             {name: nn.LayerNorm(dim, elementwise_affine=False) for name, dim in self.coarse_dims.items()})
-        self.coarse_encoders = nn.ModuleDict({name: enc(dim) for name, dim in self.coarse_dims.items()})
+        self.coarse_encoders = nn.ModuleDict({name: enc(name, dim, False) for name, dim in self.coarse_dims.items()})
         head_in = J * e * (2 if self.coarse_dims else 1)
         if fusion == "joint":
             if self.base_anchor:
@@ -1562,6 +1595,7 @@ class Model(nn.Module):
             head_input_norm=bool(getattr(args, "head_input_norm", False)),
             layout_specs=self.layout_specs,
             mospe_views=(self.mospe_views if self.mospe > 1 else ()),
+            spec_conv=bool(getattr(args, "spec_conv", False)),
         )
 
     def _envelope_features(self, x: Tensor, *, carrier=None, modulation=None) -> Tensor:
