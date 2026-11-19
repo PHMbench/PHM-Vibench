@@ -14,10 +14,12 @@ from __future__ import annotations
 import math
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
+from functools import partial
 
 import torch
 from torch import Tensor, nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 from .TSPN_fusion import GaussianBands
 
@@ -1777,22 +1779,32 @@ class Model(nn.Module):
         finally:
             object.__setattr__(self, "readout_mode", saved)
 
+    def _extension_descriptor(self, name: str, operator: nn.Module, x: Tensor) -> Tensor:
+        if name == "wavefilter":
+            return multiscale_waveform_features(operator(x.transpose(1, 2)), self.bins, self.eps)
+        if name == "envelope":
+            return self._envelope_features(x.transpose(1, 2), carrier=operator.carrier,
+                                           modulation=operator.modulation)
+        return time_frequency_features(operator.coefficients(x), self.bins, self.eps, self.log_floor,
+                                       self.readout_mode, self.coarse_groups[name])
+
     def extract_extension_features(self, x: Tensor) -> OrderedDict[str, Tensor]:
         """Return live raw B,K,D descriptors in each active view's native layout."""
         extensions = OrderedDict()
         if self.extension_bank is None:
             return extensions
-        signal = x.transpose(1, 2)
+        recompute = self.training and torch.is_grad_enabled()
         for name, operators in self.extension_bank.operators.items():
-            if name == "wavefilter":
-                values = [multiscale_waveform_features(op(signal), self.bins, self.eps) for op in operators]
-            elif name == "envelope":
-                values = [self._envelope_features(signal, carrier=op.carrier, modulation=op.modulation)
-                          for op in operators]
-            else:
-                values = [time_frequency_features(op.coefficients(x), self.bins, self.eps, self.log_floor,
-                                                  self.readout_mode, self.coarse_groups[name])
-                          for op in operators]
+            values = []
+            for operator in operators:
+                descriptor = partial(self._extension_descriptor, name, operator)
+                if recompute:
+                    # The kernels and readouts are deterministic. Masks and DropPath
+                    # are sampled later, outside the recomputed function.
+                    value = checkpoint(descriptor, x, use_reentrant=False, preserve_rng_state=False)
+                else:
+                    value = descriptor(x)
+                values.append(value)
             extensions[name] = torch.stack(values, dim=1)
         return extensions
 
