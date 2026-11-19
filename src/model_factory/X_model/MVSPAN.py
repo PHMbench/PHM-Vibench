@@ -247,6 +247,116 @@ class ChannelGaussianBands(GaussianBands):
         return int(self.center_parameter.shape[-1])
 
 
+# Band-partition feasible caps (normalized cycles/sample). The low edge is
+# shared except chirplet (rate-margin constrained); the high edges follow each
+# operator's constructor validation with ~10% parameter bounds and safety
+# margin: CWT pseudo-frequency c/(2 pi a) with c=6 (morlet) / sqrt(2)
+# (mexican_hat) must keep (c+3)/(2 pi a_lo) < 0.5 at the 0.9a scale bound;
+# Stockwell needs f_hi*1.1*(1+3/(2 pi wf)) < 0.5; chirplet rate margin
+# |rate|max*radius+3/(2 pi sigma) ~ 0.06; wavefilter/envelope keep Gaussian
+# support margins below Nyquist.
+MOSPE_BANDS = {
+    "wavefilter": (0.02, 0.42),
+    "envelope": (0.02, 0.42),
+    "morlet": (0.02, 0.29),
+    "mexican_hat": (0.02, 0.14),
+    "stockwell": (0.02, 0.30),
+    "chirplet_up": (0.068, 0.385),
+}
+MOSPE_VIEWS = ("wavefilter", "envelope", "morlet", "mexican_hat", "stockwell", "chirplet_up")
+MOSPE_CHIRP_RATES = ((2e-4, (1e-4, 3e-4)), (0.0, (-1e-4, 1e-4)), (-2e-4, (-3e-4, -1e-4)))
+
+
+def _log_bands(lo: float, hi: float, k_total: int, overlap: float = 0.2):
+    """K log-frequency bands with fractional adjacent overlap (no RNG)."""
+    length = math.log(hi) - math.log(lo)
+    width = length / (k_total - overlap * (k_total - 1))
+    bands = []
+    for i in range(k_total):
+        start = math.log(lo) + i * (1 - overlap) * width
+        bands.append((math.exp(start), math.exp(start + width)))
+    return bands
+
+
+def mospe_expert_spec(view: str, k: int, k_total: int, base_spec: Mapping):
+    """Deterministic constructor kwargs for expert k of a sparse learnable view.
+
+    Wide-Q on even experts (band linear width * 0.8), narrow-Q on odd (*0.35);
+    ~10% bounds around each new initial (matching the historical bound style).
+    Chirplet experts rotate {up, zero, down} chirp rates. Returns the mapping
+    consumed by the view's operator constructors (WaveFilter dict, envelope
+    carrier dict, or TF transform dict).
+    """
+    if view not in MOSPE_VIEWS:
+        raise ValueError(f"MoSPE experts are defined for {MOSPE_VIEWS}, not {view!r}.")
+    if not 0 <= k < k_total:
+        raise ValueError("expert index out of range")
+    lo, hi = MOSPE_BANDS[view]
+    band_lo, band_hi = _log_bands(lo, hi, k_total)[k]
+    wide = (k % 2 == 0)
+    transform = dict(base_spec["transform"]) if "transform" in base_spec else dict(base_spec)
+    if view == "wavefilter":
+        center = math.sqrt(band_lo * band_hi)
+        bandwidth = (band_hi - band_lo) * (0.8 if wide else 0.35)
+        return {"center": center, "bandwidth": bandwidth,
+                "center_bounds": [max(0.008, center - 0.4 * bandwidth), min(0.49, center + 0.4 * bandwidth)],
+                "bandwidth_bounds": [0.9 * bandwidth, 1.1 * bandwidth]}
+    if view == "envelope":
+        carrier = dict(base_spec["carrier"])
+        modulation = dict(base_spec["modulation"])
+        width_log = math.log(band_hi) - math.log(band_lo)
+        c1 = math.exp(math.log(band_lo) + 0.25 * width_log)
+        c2 = math.exp(math.log(band_lo) + 0.75 * width_log)
+        wc = min(0.025, 0.2 * (c2 - c1))
+        carrier.update(centers=[c1, c2], widths=[wc, wc],
+                       center_bounds=[[max(0.006, c - 0.1 * c), c + 0.1 * c] for c in (c1, c2)],
+                       width_bounds=[[0.9 * wc, 1.1 * wc]] * 2)
+        return {"carrier": carrier, "modulation": modulation}
+    # Time-frequency operators: R geometric in-band rows.
+    rows = {"morlet": 4, "mexican_hat": 4, "stockwell": 5, "chirplet_up": 4}[view]
+    start = math.log(band_lo)
+    width_log = math.log(band_hi) - math.log(band_lo)
+    freqs = [math.exp(start + (j + 0.5) * width_log / rows) for j in range(rows)]
+    if view in ("morlet", "mexican_hat"):
+        center = 6.0 if view == "morlet" else math.sqrt(2.)
+        scales = [center / (2 * math.pi * f) for f in freqs]
+        transform.update(scales=scales,
+                         scale_bounds=[[0.9 * a, 1.1 * a] for a in scales])
+        return transform
+    transform.update(frequencies=freqs,
+                     frequency_bounds=[[0.9 * f, 1.1 * f] for f in freqs])
+    if view == "chirplet_up":
+        rate, rate_bounds = MOSPE_CHIRP_RATES[k % len(MOSPE_CHIRP_RATES)]
+        transform.update(chirp_rate=rate, chirp_rate_bounds=list(rate_bounds))
+    return transform
+
+
+class ExpertRouter(nn.Module):
+    """Two-feature soft router over K operator experts of one view."""
+
+    def __init__(self):
+        super().__init__()
+        self.w_route = nn.Parameter(torch.tensor([1.0, 0.25]))
+        self.log_tau = nn.Parameter(torch.zeros(()))
+
+    def forward(self, summaries: Tensor) -> Tensor:
+        # summaries: (B, K, 2) raw pre-normalization statistics.
+        standard = (summaries - summaries.mean(dim=1, keepdim=True)) / (
+            summaries.std(dim=1, keepdim=True) + 1e-6)
+        logits = torch.einsum("bks,s->bk", standard, self.w_route) / torch.exp(self.log_tau)
+        logits = logits - logits.mean(dim=1, keepdim=True)
+        return torch.softmax(logits, dim=1)
+
+
+def _descriptor_summary(z: Tensor, eps: float) -> Tensor:
+    """log-RMS and kurtosis of a raw descriptor row (pre asinh/normalization)."""
+    centered = z - z.mean(dim=-1, keepdim=True)
+    rms = torch.log(z.square().mean(dim=-1) + eps)
+    fourth = centered.pow(4).mean(dim=-1)
+    var = centered.square().mean(dim=-1)
+    kurtosis = fourth / (var.square() + eps)
+    return torch.stack((rms, kurtosis), dim=-1)
+
 WAVEFORM_STATS = (
     "mean", "rms", "std", "absolute_mean", "peak_to_peak", "skewness",
     "pearson_kurtosis", "crest_factor", "time_energy_entropy", "spectral_entropy",
@@ -882,6 +992,7 @@ class FeatureGatedClassifier(nn.Module):
         view_drop_tau: float = 0.04,
         base_anchor: bool = False,
         freq_pool_kernel: int = 0,
+        mospe_views: Sequence[str] = (),
     ):
         super().__init__()
         if type(classes) is not int or classes < 2 or not feature_dims:
@@ -1048,6 +1159,14 @@ class FeatureGatedClassifier(nn.Module):
 
         self.register_buffer("group_sizes", torch.tensor(tuple(self.feature_dims.values()), dtype=torch.long),
                              persistent=False)
+        # MoSPE hidden expert routing: one two-feature soft router per sparse
+        # view; the normalized routing entropy EMA persists into checkpoints.
+        self.mospe_views = tuple(mospe_views)
+        if set(self.mospe_views) - set(self.feature_dims):
+            raise ValueError("mospe_views must be a subset of the declared feature views.")
+        if self.mospe_views:
+            self.mospe_route = nn.ModuleDict({name: ExpertRouter() for name in self.mospe_views})
+            self.register_buffer("route_entropy", torch.zeros(len(self.mospe_views)))
 
     def prepare_features(self, features: Mapping[str, Tensor]) -> Tensor:
         """Normalize named descriptors before gating; no target-fitted state."""
@@ -1078,8 +1197,17 @@ class FeatureGatedClassifier(nn.Module):
                                 feature_mask: Tensor | None = None,
                                 conditioning_mask: Tensor | None = None,
                                 frozen_weights: Tensor | None = None,
-                                coarse_features: Mapping[str, Tensor] | None = None) -> dict:
-        """Intervene on normalized descriptors of a fixed predictor."""
+                                coarse_features: Mapping[str, Tensor] | None = None,
+                                mospe_variants: Mapping[str, Sequence[Tensor]] | None = None,
+                                mospe_summaries: Mapping[str, Tensor] | None = None) -> dict:
+        """Intervene on normalized descriptors of a fixed predictor.
+
+        MoSPE variants are routed on the calibrated primary path only: expert
+        blocks reuse the SAME per-view additive calibration weights as their
+        primary (single-factor cleanliness) and the SHARED view encoder; the
+        pre-normalization energy/kurtosis summaries drive a soft router.
+        Interventions (feature_mask/frozen_weights) apply to the primary path.
+        """
         if u.ndim != 2 or u.shape[1] != self.dimension or not torch.isfinite(u).all():
             raise ValueError(f"Expected finite normalized B,{self.dimension} features.")
         for name, mask in (("feature_mask", feature_mask), ("conditioning_mask", conditioning_mask)):
@@ -1102,8 +1230,29 @@ class FeatureGatedClassifier(nn.Module):
             modulated = modulated * feature_mask
         pieces = modulated.split(tuple(self.feature_dims.values()), dim=-1)
         embeddings = OrderedDict()
+        offsets, off = OrderedDict(), 0
+        for name, dimension in self.feature_dims.items():
+            offsets[name] = off
+            off += dimension
+        route_index = {name: i for i, name in enumerate(self.mospe_views)}
         for name, block in zip(self.feature_dims, pieces):
             e = self.encoders[name](self._fine_transform(block, name))
+            if (name in route_index and mospe_variants is not None and name in mospe_variants
+                    and mospe_summaries is not None and name in mospe_summaries):
+                dimension = self.feature_dims[name]
+                w_j = weights[:, offsets[name]:offsets[name] + dimension]
+                heads = [e]
+                for z_k in mospe_variants[name]:
+                    normalized_k = self.normalizers[name](torch.asinh(z_k))
+                    modulated_k = (normalized_k + (w_j - 1)
+                                   if self.gate_mode == "additive_control" else normalized_k * w_j)
+                    heads.append(self.encoders[name](self._fine_transform(modulated_k, name)))
+                pi = self.mospe_route[name](mospe_summaries[name].to(e.device, e.dtype))
+                e = sum(pi[:, k, None] * h for k, h in enumerate(heads))
+                if self.training:
+                    with torch.no_grad():
+                        entropy = -(pi * torch.log(pi + 1e-8)).sum(-1).mean() / math.log(pi.shape[1])
+                        self.route_entropy[route_index[name]].mul_(0.95).add_(entropy * 0.05)
             dp = self.view_droppath.get(name, 0.0)
             if self.training and dp > 0.0:
                 if self.loss_gated and self.view_drop_pmax > 0.0:
@@ -1153,12 +1302,20 @@ class FeatureGatedClassifier(nn.Module):
         return {"logits": logits, "weights": weights,
                 "modulated_features": modulated, "embeddings": embeddings}
 
-    def forward(self, features: Mapping[str, Tensor], coarse_features: Mapping[str, Tensor] | None = None) -> Tensor:
-        return self.forward_from_normalized(self.prepare_features(features), coarse_features=coarse_features)["logits"]
+    def forward(self, features: Mapping[str, Tensor], coarse_features: Mapping[str, Tensor] | None = None, *,
+                mospe_variants: Mapping[str, Sequence[Tensor]] | None = None,
+                mospe_summaries: Mapping[str, Tensor] | None = None) -> Tensor:
+        return self.forward_from_normalized(self.prepare_features(features), coarse_features=coarse_features,
+                                            mospe_variants=mospe_variants,
+                                            mospe_summaries=mospe_summaries)["logits"]
 
-    def forward_details(self, features: Mapping[str, Tensor], coarse_features: Mapping[str, Tensor] | None = None) -> dict:
+    def forward_details(self, features: Mapping[str, Tensor], coarse_features: Mapping[str, Tensor] | None = None, *,
+                        mospe_variants: Mapping[str, Sequence[Tensor]] | None = None,
+                        mospe_summaries: Mapping[str, Tensor] | None = None) -> dict:
         u = self.prepare_features(features)
-        return {**self.forward_from_normalized(u, coarse_features=coarse_features), "normalized_features": u}
+        return {**self.forward_from_normalized(u, coarse_features=coarse_features,
+                                               mospe_variants=mospe_variants,
+                                               mospe_summaries=mospe_summaries), "normalized_features": u}
 
     def _fine_transform(self, block: Tensor, name: str) -> Tensor:
         """Encoder-input transform on a calibrated fine block. The gate/calibration
@@ -1269,20 +1426,35 @@ class Model(nn.Module):
         self.sensor_phi_lambda = float(getattr(args, "sensor_phi_lambda", 1e-4))
         sensor_jitter = float(getattr(args, "sensor_phi_jitter", 0.05))
         phi_channels = self.in_channels if (self.sensor_phi and self.in_channels >= 2) else 1
+        self.mospe = int(getattr(args, "mospe_experts", 1) or 1)
+        if self.mospe not in (1, 2, 3, 4):
+            raise ValueError("mospe_experts must be 1 (off), 2, 3 or 4.")
+        self.mospe_views = tuple(v for v in MOSPE_VIEWS if v in self.active_views)
+        if self.mospe > 1 and not self.mospe_views:
+            raise ValueError("mospe_experts>1 requires at least one sparse learnable view active.")
+        self._mospe_variants = {}
+        self._mospe_summaries = {}
+
+        def wavefilter_kwargs(k):
+            return (dict(args.wf) if self.mospe == 1 or "wavefilter" not in self.mospe_views
+                    else mospe_expert_spec("wavefilter", k, self.mospe, dict(args.wf)))
+
         if "wavefilter" in self.active_views:
-            self.wf = BoundedWaveFilter(**dict(args.wf), channels=phi_channels,
+            self.wf = BoundedWaveFilter(**wavefilter_kwargs(0), channels=phi_channels,
                                         channel_jitter=sensor_jitter)
         else:
             self.wf = None
         if "envelope" in self.active_views:
             env = specs["envelope"]
+            carrier_spec = (env["carrier"] if self.mospe == 1 or "envelope" not in self.mospe_views
+                            else mospe_expert_spec("envelope", 0, self.mospe, env)["carrier"])
             if phi_channels > 1:
-                self.carrier = ChannelGaussianBands(**env["carrier"], channels=phi_channels,
+                self.carrier = ChannelGaussianBands(**carrier_spec, channels=phi_channels,
                                                     channel_jitter=sensor_jitter)
                 self.modulation = ChannelGaussianBands(**env["modulation"], channels=phi_channels,
                                                        channel_jitter=sensor_jitter)
             else:
-                self.carrier = GaussianBands(**env["carrier"])
+                self.carrier = GaussianBands(**carrier_spec)
                 self.modulation = GaussianBands(**env["modulation"])
             self.lags = tuple(env["diagnostics"]["lags"])
             if (self.carrier.count, self.modulation.count, self.lags) != (2, 3, (16, 32, 64)):
@@ -1294,6 +1466,10 @@ class Model(nn.Module):
             self.modulation = None
             self.lags = ()
 
+        def transform_kwargs(name, spec, k):
+            return (spec["transform"] if self.mospe == 1 or name not in self.mospe_views
+                    else mospe_expert_spec(name, k, self.mospe, spec))
+
         self.transforms = nn.ModuleDict()
         self.coarse_groups = {}
         for name, rows in TF_ROWS.items():
@@ -1301,12 +1477,44 @@ class Model(nn.Module):
                 continue
             spec = specs[name]
             branch = TimeFrequencyBranch(spec["type"], self.in_channels,
-                                         spec["transform"], spec["readout"],
+                                         transform_kwargs(name, spec, 0), spec["readout"],
                                          channels=phi_channels, channel_jitter=sensor_jitter)
             if branch.transform.row_count != rows:
                 raise ValueError(f"{name}: changed rows require an explicit dimension/config revision.")
             self.transforms[name] = branch.transform
             self.coarse_groups[name] = 8 if name.startswith("stft_") else rows
+
+        # MoSPE hidden expert dimension: K-1 additional band-anchored operator
+        # copies per sparse learnable view (expert 0 is the primary above).
+        self.mospe_expert_ops = nn.ModuleDict()
+        if self.mospe > 1:
+            from .TSPN_tf_operators import CWTMap, ChirpletMap, StockwellMap
+            tf_kind = {"morlet": (CWTMap,), "mexican_hat": (CWTMap,),
+                       "stockwell": (StockwellMap,), "chirplet_up": (ChirpletMap,)}
+            for view in self.mospe_views:
+                for k in range(1, self.mospe):
+                    spec_k = mospe_expert_spec(view, k, self.mospe,
+                                               specs.get(view, dict(args.wf)))
+                    if view == "wavefilter":
+                        self.mospe_expert_ops[f"{view}_k{k}"] = BoundedWaveFilter(
+                            **spec_k, channels=phi_channels, channel_jitter=sensor_jitter)
+                    elif view == "envelope":
+                        if phi_channels > 1:
+                            carrier_k = ChannelGaussianBands(**spec_k["carrier"], channels=phi_channels,
+                                                             channel_jitter=sensor_jitter)
+                            modulation_k = ChannelGaussianBands(**spec_k["modulation"], channels=phi_channels,
+                                                                channel_jitter=sensor_jitter)
+                        else:
+                            carrier_k = GaussianBands(**spec_k["carrier"])
+                            modulation_k = GaussianBands(**spec_k["modulation"])
+                        holder = nn.Module()
+                        holder.carrier = carrier_k
+                        holder.modulation = modulation_k
+                        self.mospe_expert_ops[f"{view}_k{k}"] = holder
+                    else:
+                        (cls,) = tf_kind[view]
+                        self.mospe_expert_ops[f"{view}_k{k}"] = cls(
+                            **spec_k, channels=phi_channels, channel_jitter=sensor_jitter)
 
         self.layout_specs = expected_layout_specs(
             self.in_channels, self.readout_mode, self.bins, active_views=self.active_views
@@ -1353,17 +1561,20 @@ class Model(nn.Module):
             encoder_input_scale=getattr(args, "encoder_input_scale", "none"),
             head_input_norm=bool(getattr(args, "head_input_norm", False)),
             layout_specs=self.layout_specs,
+            mospe_views=(self.mospe_views if self.mospe > 1 else ()),
         )
 
-    def _envelope_features(self, x: Tensor) -> Tensor:
+    def _envelope_features(self, x: Tensor, *, carrier=None, modulation=None) -> Tensor:
+        carrier = self.carrier if carrier is None else carrier
+        modulation = self.modulation if modulation is None else modulation
         n = x.shape[-1]
         if n <= max(self.lags) + 1:
             raise ValueError("Envelope lag correlations need measured overlapping pairs.")
-        self.carrier.check_grid(n)
-        self.modulation.check_grid(n)
+        carrier.check_grid(n)
+        modulation.check_grid(n)
         frequency = torch.fft.rfftfreq(n, device=x.device, dtype=x.dtype)
         spectrum = torch.fft.rfft(x, dim=-1, norm="ortho")
-        carrier_mask = self.carrier(frequency)
+        carrier_mask = carrier(frequency)
         if carrier_mask.ndim == 2:
             carrier_mask = carrier_mask[None, None]
         filtered = torch.fft.irfft(spectrum[:, :, None] * carrier_mask,
@@ -1372,7 +1583,7 @@ class Model(nn.Module):
         mean = envelope.mean(-1, keepdim=True)
         centered = envelope - mean
         power = torch.fft.rfft(centered, dim=-1, norm="ortho").abs().square()
-        masks = self.modulation(frequency)
+        masks = modulation(frequency)
         masks = masks / masks.sum(-1, keepdim=True)
         if masks.ndim == 2:
             energy = torch.einsum("bckf,mf->bckm", power, masks)
@@ -1402,6 +1613,9 @@ class Model(nn.Module):
             raise ValueError("MV-SPAN feature-gated configuration expects finite float B,4096,C input from native DataFactory.")
         signal = x.transpose(1, 2)
         features = OrderedDict()
+        experts = (self.mospe > 1 and self.readout_mode in ("fine", "anchored_ms"))
+        self._mospe_variants = {}   # view -> list of raw expert descriptors (k>=1)
+        self._mospe_summaries = {}  # view -> (B, K, 2) pre-normalization summaries
         for name in ("identity", "hilbert", "wavefilter"):
             if name not in self.active_views:
                 continue
@@ -1418,13 +1632,42 @@ class Model(nn.Module):
                 features[name] = torch.stack(((value.square().mean(-1) + self.eps).sqrt(),
                                               (centered.square().mean(-1) + self.eps).sqrt(),
                                               value.abs().mean(-1)), -1).flatten(1)
+            if experts and name == "wavefilter":
+                self._collect_experts(
+                    name,
+                    [multiscale_waveform_features(self.mospe_expert_ops[f"{name}_k{k}"](signal),
+                                                  self.bins, self.eps)
+                     for k in range(1, self.mospe)],
+                    features[name])
         if "envelope" in self.active_views:
             features["envelope"] = self._envelope_features(signal)
+            if experts:
+                holder_feats = [self._envelope_features(
+                    signal,
+                    carrier=self.mospe_expert_ops[f"envelope_k{k}"].carrier,
+                    modulation=self.mospe_expert_ops[f"envelope_k{k}"].modulation)
+                    for k in range(1, self.mospe)]
+                self._collect_experts("envelope", holder_feats, features["envelope"])
         for name, transform in self.transforms.items():
             features[name] = time_frequency_features(transform.coefficients(x), self.bins,
                                                     self.eps, self.log_floor, self.readout_mode,
                                                     self.coarse_groups[name])
+            if experts and name in self.mospe_views:
+                self._collect_experts(
+                    name,
+                    [time_frequency_features(self.mospe_expert_ops[f"{name}_k{k}"].coefficients(x),
+                                             self.bins, self.eps, self.log_floor,
+                                             self.readout_mode, self.coarse_groups[name])
+                     for k in range(1, self.mospe)],
+                    features[name])
         return OrderedDict((name, features[name]) for name in self.active_views)
+
+    def _collect_experts(self, name: str, expert_descriptors: list, primary: Tensor) -> None:
+        """Stash raw expert variants and pre-normalization summaries (k=0 first)."""
+        variants = [primary] + expert_descriptors
+        self._mospe_variants[name] = expert_descriptors
+        self._mospe_summaries[name] = torch.stack(
+            [_descriptor_summary(z, self.eps) for z in variants], dim=1)
 
     def _extract_coarse(self, x: Tensor) -> OrderedDict:
         """Coarse descriptors per view (the v6.1 coarse extraction, always available)."""
@@ -1437,12 +1680,19 @@ class Model(nn.Module):
 
     def forward(self, x: Tensor, data_id=None, task_id=None) -> Tensor:
         coarse = self._extract_coarse(x) if self._anchored else None
-        return self.classifier(self.extract_features(x), coarse_features=coarse)
+        features = self.extract_features(x)
+        return self.classifier(features, coarse_features=coarse,
+                               mospe_variants=self._mospe_variants or None,
+                               mospe_summaries=self._mospe_summaries or None)
 
     def forward_details(self, x: Tensor) -> dict:
-        features = self.extract_features(x)
         coarse = self._extract_coarse(x) if self._anchored else None
-        return {**self.classifier.forward_details(features, coarse_features=coarse), "features": features}
+        features = self.extract_features(x)
+        details = self.classifier.forward_details(
+            features, coarse_features=coarse,
+            mospe_variants=self._mospe_variants or None,
+            mospe_summaries=self._mospe_summaries or None)
+        return {**details, "features": features}
 
     def _sensor_phi_families(self) -> list[Tensor]:
         """Effective bounded coordinates per operator family as (C, N) tables."""
