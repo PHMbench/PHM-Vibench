@@ -19,6 +19,8 @@ import torch
 from torch import Tensor, nn
 import torch.nn.functional as F
 
+from .TSPN_fusion import GaussianBands
+
 
 VIEW_NAMES = (
     "identity", "hilbert", "wavefilter", "envelope", "stft_short",
@@ -154,11 +156,15 @@ def time_frequency_features(coeff: Tensor, bins: int, eps: float,
 class BoundedWaveFilter(nn.Module):
     """The existing WF Gaussian frequency response, with two bounded coordinates.
 
-    Response exp(-((f-center)/(2*bandwidth))**2), shared across sensor channels.
-    Bounds do not constitute a physical band-limit or a robustness certificate.
+    Response exp(-((f-center)/(2*bandwidth))**2). With channels==1 the two
+    coordinates are shared across sensor channels (the historical behavior);
+    with channels>1 each sensor channel owns an independent bounded pair,
+    initialized at deterministic offsets around the declared pair (channel 0
+    exact). Bounds do not constitute a physical band-limit or robustness proof.
     """
     def __init__(self, center: float, bandwidth: float,
-                 center_bounds: Sequence[float], bandwidth_bounds: Sequence[float]):
+                 center_bounds: Sequence[float], bandwidth_bounds: Sequence[float],
+                 channels: int = 1, channel_jitter: float = 0.05):
         super().__init__()
         bounds = torch.tensor([center_bounds, bandwidth_bounds], dtype=torch.float32)
         initial = torch.tensor([center, bandwidth], dtype=torch.float32)
@@ -167,7 +173,21 @@ class BoundedWaveFilter(nn.Module):
                 or bounds[0, 0] <= 0 or bounds[0, 1] >= .5 or bounds[1, 0] <= 0):
             raise ValueError("WF needs positive valid bounds strictly containing its initial coordinates.")
         self.register_buffer("bounds", bounds)
-        self.coordinates = nn.Parameter(torch.logit((initial - bounds[:, 0]) / (bounds[:, 1] - bounds[:, 0])))
+        self.channels = int(channels)
+        if self.channels < 1:
+            raise ValueError("WF channels must be a positive int.")
+        if self.channels == 1:
+            self.coordinates = nn.Parameter(
+                torch.logit((initial - bounds[:, 0]) / (bounds[:, 1] - bounds[:, 0])))
+        else:
+            offsets = torch.arange(self.channels, dtype=torch.float32) / (self.channels - 1)
+            span = bounds[:, 1] - bounds[:, 0]
+            shifted = initial[None, :] + (float(channel_jitter) * span)[None, :] * offsets[:, None]
+            keep = 0.05 * span
+            shifted = shifted.clamp(min=(bounds[:, 0] + keep)[None, :], max=(bounds[:, 1] - keep)[None, :])
+            shifted[0] = initial
+            self.coordinates = nn.Parameter(
+                torch.logit((shifted - bounds[:, 0][None, :]) / span[None, :]))
 
     def effective_parameters(self) -> Tensor:
         return self.bounds[:, 0] + self.coordinates.sigmoid() * (self.bounds[:, 1] - self.bounds[:, 0])
@@ -175,9 +195,56 @@ class BoundedWaveFilter(nn.Module):
     def forward(self, x: Tensor) -> Tensor:
         effective = self.effective_parameters()
         frequency = torch.fft.rfftfreq(x.shape[-1], device=x.device, dtype=x.dtype)
-        mask = torch.exp(-((frequency - effective[0]) / (2 * effective[1])).square())
+        if effective.ndim == 1:
+            mask = torch.exp(-((frequency - effective[0]) / (2 * effective[1])).square())
+        else:
+            mask = torch.exp(-((frequency[None, :] - effective[:, 0:1])
+                               / (2 * effective[:, 1:2])).square())
         return torch.fft.irfft(torch.fft.rfft(x, dim=-1, norm="ortho") * mask,
                                n=x.shape[-1], dim=-1, norm="ortho")
+
+
+class ChannelGaussianBands(GaussianBands):
+    """GaussianBands with independent per-sensor-channel bounded centers/widths.
+
+    The parent constructor validates the declared vectors and bounds and keeps
+    them shared; this subclass replaces the two parameters with (channels, N)
+    logit coordinates at deterministic offsets around the declared values
+    (channel 0 exact, others shifted by channel_jitter * bound_span * c/(C-1),
+    clamped to keep >=5% of the span from either edge). parameters_in_frequency
+    broadcasts the shared bounds against the (C, N) parameters unchanged.
+    """
+    def __init__(self, centers, widths, center_bounds, width_bounds,
+                 channels: int, channel_jitter: float = 0.05):
+        super().__init__(centers, widths, center_bounds, width_bounds)
+        if type(channels) is not int or channels < 2:
+            raise ValueError("ChannelGaussianBands requires channels >= 2.")
+        if not 0.0 <= float(channel_jitter) < 0.5:
+            raise ValueError("channel_jitter must lie in [0, 0.5).")
+        offsets = torch.arange(channels, dtype=torch.float32) / (channels - 1)
+
+        def channelize(initial: Tensor, limits: Tensor) -> nn.Parameter:
+            span = limits[:, 1] - limits[:, 0]
+            keep = 0.05 * span
+            shifted = initial[None, :] + (float(channel_jitter) * span)[None, :] * offsets[:, None]
+            shifted = shifted.clamp(min=(limits[:, 0] + keep)[None, :],
+                                    max=(limits[:, 1] - keep)[None, :])
+            shifted[0] = initial
+            return nn.Parameter(torch.logit((shifted - limits[:, 0][None, :]) / span[None, :]))
+
+        self.center_parameter = channelize(torch.as_tensor(centers, dtype=torch.float32),
+                                           self.center_bounds)
+        self.width_parameter = channelize(torch.as_tensor(widths, dtype=torch.float32),
+                                          self.width_bounds)
+
+    def forward(self, frequency: Tensor) -> Tensor:
+        center, width = self.parameters_in_frequency()  # (C, N), (C, N)
+        return torch.exp(-.5 * ((frequency[None, None, :] - center[:, :, None])
+                                / width[:, :, None]).square())
+
+    @property
+    def count(self) -> int:
+        return int(self.center_parameter.shape[-1])
 
 
 WAVEFORM_STATS = (
@@ -1198,14 +1265,25 @@ class Model(nn.Module):
         # when full 10-view mode is active; for subset controls (`MVSPAN-base` /
         # `MVSPAN-single`), construct only active operator modules so unused
         # branches receive neither parameters nor zero gradients.
+        self.sensor_phi = bool(getattr(args, "sensor_phi", False))
+        self.sensor_phi_lambda = float(getattr(args, "sensor_phi_lambda", 1e-4))
+        sensor_jitter = float(getattr(args, "sensor_phi_jitter", 0.05))
+        phi_channels = self.in_channels if (self.sensor_phi and self.in_channels >= 2) else 1
         if "wavefilter" in self.active_views:
-            self.wf = BoundedWaveFilter(**dict(args.wf))
+            self.wf = BoundedWaveFilter(**dict(args.wf), channels=phi_channels,
+                                        channel_jitter=sensor_jitter)
         else:
             self.wf = None
         if "envelope" in self.active_views:
             env = specs["envelope"]
-            self.carrier = GaussianBands(**env["carrier"])
-            self.modulation = GaussianBands(**env["modulation"])
+            if phi_channels > 1:
+                self.carrier = ChannelGaussianBands(**env["carrier"], channels=phi_channels,
+                                                    channel_jitter=sensor_jitter)
+                self.modulation = ChannelGaussianBands(**env["modulation"], channels=phi_channels,
+                                                       channel_jitter=sensor_jitter)
+            else:
+                self.carrier = GaussianBands(**env["carrier"])
+                self.modulation = GaussianBands(**env["modulation"])
             self.lags = tuple(env["diagnostics"]["lags"])
             if (self.carrier.count, self.modulation.count, self.lags) != (2, 3, (16, 32, 64)):
                 raise ValueError("This declared envelope readout requires 2 carriers, 3 modulation bands and lags 16/32/64.")
@@ -1223,7 +1301,8 @@ class Model(nn.Module):
                 continue
             spec = specs[name]
             branch = TimeFrequencyBranch(spec["type"], self.in_channels,
-                                         spec["transform"], spec["readout"])
+                                         spec["transform"], spec["readout"],
+                                         channels=phi_channels, channel_jitter=sensor_jitter)
             if branch.transform.row_count != rows:
                 raise ValueError(f"{name}: changed rows require an explicit dimension/config revision.")
             self.transforms[name] = branch.transform
@@ -1284,7 +1363,10 @@ class Model(nn.Module):
         self.modulation.check_grid(n)
         frequency = torch.fft.rfftfreq(n, device=x.device, dtype=x.dtype)
         spectrum = torch.fft.rfft(x, dim=-1, norm="ortho")
-        filtered = torch.fft.irfft(spectrum[:, :, None] * self.carrier(frequency)[None, None],
+        carrier_mask = self.carrier(frequency)
+        if carrier_mask.ndim == 2:
+            carrier_mask = carrier_mask[None, None]
+        filtered = torch.fft.irfft(spectrum[:, :, None] * carrier_mask,
                                   n=n, dim=-1, norm="ortho")
         envelope = self._analytic_envelope(filtered)
         mean = envelope.mean(-1, keepdim=True)
@@ -1292,7 +1374,10 @@ class Model(nn.Module):
         power = torch.fft.rfft(centered, dim=-1, norm="ortho").abs().square()
         masks = self.modulation(frequency)
         masks = masks / masks.sum(-1, keepdim=True)
-        energy = torch.einsum("bckf,mf->bckm", power, masks)
+        if masks.ndim == 2:
+            energy = torch.einsum("bckf,mf->bckm", power, masks)
+        else:
+            energy = torch.einsum("bckf,cmf->bckm", power, masks)
         yc = filtered - filtered.mean(-1, keepdim=True)
         variance = yc.square().mean(-1, keepdim=True)
         kurtosis = yc.pow(4).mean(-1, keepdim=True) / (variance + self.eps).square()
@@ -1358,6 +1443,55 @@ class Model(nn.Module):
         features = self.extract_features(x)
         coarse = self._extract_coarse(x) if self._anchored else None
         return {**self.classifier.forward_details(features, coarse_features=coarse), "features": features}
+
+    def _sensor_phi_families(self) -> list[Tensor]:
+        """Effective bounded coordinates per operator family as (C, N) tables."""
+        from .TSPN_tf_operators import CWTMap, ChirpletMap, STFTMap, StockwellMap
+        out = []
+
+        def add(value):
+            if value is None:
+                return
+            v = torch.as_tensor(value, dtype=torch.float32)
+            if v.ndim == 0:
+                v = v.reshape(1, 1)
+            elif v.ndim == 1:
+                v = v[None, :]
+            out.append(v)
+
+        if self.wf is not None:
+            add(self.wf.effective_parameters())
+        if self.carrier is not None:
+            add(self.carrier.parameters_in_frequency()[0])
+            add(self.carrier.parameters_in_frequency()[1])
+        if self.modulation is not None:
+            add(self.modulation.parameters_in_frequency()[0])
+            add(self.modulation.parameters_in_frequency()[1])
+        for transform in self.transforms.values():
+            if isinstance(transform, CWTMap) and transform.learnable:
+                add(transform.effective_scales())
+            elif isinstance(transform, StockwellMap) and transform.learnable:
+                add(transform.current_frequency())
+            elif isinstance(transform, ChirpletMap) and transform.learnable:
+                add(transform.current_frequency())
+                add(transform.current_chirp_rate())
+            elif isinstance(transform, STFTMap) and transform.learnable:
+                add(transform.effective_window_exponent())
+        return out
+
+    def consume_auxiliary_losses(self):
+        """Cross-channel center anchoring for per-sensor phi (Default_task hook)."""
+        if not self.sensor_phi or self.in_channels < 2 or self.sensor_phi_lambda <= 0.0:
+            return {}
+        families = self._sensor_phi_families()
+        if not families:
+            return {}
+        penalty = None
+        for table in families:
+            deviation = table - table.mean(dim=0, keepdim=True)
+            term = deviation.square().mean()
+            penalty = term if penalty is None else penalty + term
+        return {"sensor_phi_anchor": self.sensor_phi_lambda * penalty}
 
     def descriptor_names(self) -> OrderedDict:
         return descriptor_names(self.in_channels, self.readout_mode, self.bins, active_views=self.active_views)

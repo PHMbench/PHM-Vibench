@@ -47,6 +47,35 @@ def _bounded_value(parameter: Tensor, bounds: Tensor) -> Tensor:
     return bounds[..., 0] + torch.sigmoid(parameter) * (bounds[..., 1] - bounds[..., 0])
 
 
+def _channel_initial(initial, bounds, channels: int, jitter: float, name: str):
+    """Per-sensor-channel logit coordinates around a declared shared init.
+
+    Channel 0 keeps the declared initial exactly; channel c>0 shifts by
+    ``jitter * bound_span * c/(channels-1)`` (deterministic, no RNG), clamped to
+    keep every channel at least 5% of the bound span away from either edge.
+    Bounds stay shared ``(N, 2)`` and broadcast against the ``(C, N)`` parameter.
+    """
+    init = torch.as_tensor(initial, dtype=torch.float64)
+    interval = torch.as_tensor(bounds, dtype=torch.float64)
+    if init.ndim != 1 or interval.shape != init.shape + (2,) or init.numel() == 0:
+        raise ValueError(f"{name}: need vector initials with per-element bounds.")
+    if type(channels) is not int or channels < 1 or not (0.0 <= float(jitter) < 0.5):
+        raise ValueError(f"{name}: channels must be a positive int and jitter in [0, 0.5).")
+    ratio = (init - interval[:, 0]) / (interval[:, 1] - interval[:, 0])
+    if not torch.isfinite(init).all() or not torch.all((ratio > 0) & (ratio < 1)):
+        raise ValueError(f"{name}: initials must be finite and strictly inside bounds.")
+    if channels == 1:
+        return torch.logit(ratio), interval
+    span = interval[:, 1] - interval[:, 0]
+    offsets = torch.arange(channels, dtype=torch.float64) / (channels - 1)
+    shifted = init[None, :] + (jitter * span)[None, :] * offsets[:, None]
+    keep = 0.05 * span
+    shifted = shifted.clamp(min=(interval[:, 0] + keep)[None, :], max=(interval[:, 1] - keep)[None, :])
+    shifted[0] = init  # channel 0 is the declared initial exactly
+    fraction = (shifted - interval[:, 0][None, :]) / span[None, :]
+    return torch.logit(fraction), interval
+
+
 class STFTMap(nn.Module):
     """Unit-energy Hann-window complex STFT; win_length is independent of n_fft.
 
@@ -55,7 +84,7 @@ class STFTMap(nn.Module):
     """
     def __init__(self, win_length: int, n_fft: int, hop_length: int, *,
                  learnable: bool = False, trainable: bool = True, window_exponent: float = 1.,
-                 window_exponent_bounds=None):
+                 window_exponent_bounds=None, channels: int = 1, channel_jitter: float = 0.05):
         super().__init__()
         if not (4 <= win_length <= n_fft and 1 <= hop_length <= win_length):
             raise ValueError("Require 4 <= win_length <= n_fft and 1 <= hop <= win_length.")
@@ -66,13 +95,23 @@ class STFTMap(nn.Module):
         self.row_count = n_fft // 2 + 1
         self.coordinate_kind = "frequency_cycles_per_sample"
         self.learnable = _learning_mode(learnable, trainable)
+        self.channels = int(channels)
+        if self.channels < 1:
+            raise ValueError("channels must be a positive int.")
         if self.learnable:
-            param, bounds = _bounded_initial(window_exponent, window_exponent_bounds, "window_exponent")
+            if self.channels == 1:
+                param, bounds = _bounded_initial(window_exponent, window_exponent_bounds, "window_exponent")
+            else:
+                param, bounds = _channel_initial(
+                    torch.full((1,), float(window_exponent)),
+                    torch.as_tensor(window_exponent_bounds, dtype=torch.float64).reshape(1, 2),
+                    self.channels, float(channel_jitter), "window_exponent")
+                param = param.reshape(self.channels)
             if not torch.all(bounds > 0):
                 raise ValueError("Window exponent bounds must be positive.")
             self.window_exponent_parameter = nn.Parameter(param, requires_grad=trainable)
             self.register_buffer("window_exponent_bounds", bounds)
-        elif window_exponent != 1. or window_exponent_bounds is not None:
+        elif window_exponent != 1. or window_exponent_bounds is not None or channels != 1:
             raise ValueError("Nondefault STFT window shape requires learnable=True and explicit bounds.")
 
     def effective_window_exponent(self):
@@ -88,14 +127,21 @@ class STFTMap(nn.Module):
             return self.window
         # The constant normalization of the stored Hann cancels after raising
         # it to a positive exponent and normalizing the result to unit energy.
-        w = self.window.pow(self.effective_window_exponent())
-        return w / torch.linalg.vector_norm(w)
+        exponent = self.effective_window_exponent()
+        if exponent.ndim == 0:
+            w = self.window.pow(exponent)
+            return w / torch.linalg.vector_norm(w)
+        w = self.window.pow(exponent.reshape(-1, 1))
+        return w / torch.linalg.vector_norm(w, dim=-1, keepdim=True)
 
     def coefficients(self, x: Tensor) -> Tensor:
         if x.shape[1] < self.win_length:
             raise ValueError("Input is shorter than the measured STFT window.")
         frames = x.transpose(1, 2).unfold(-1, self.win_length, self.hop_length)
-        values = torch.fft.rfft(frames * self._current_window().to(x), n=self.n_fft, dim=-1)
+        window = self._current_window().to(x)
+        if window.ndim == 2:
+            window = window[:, None, :]  # (C, 1, W) against frames (B, C, T, W)
+        values = torch.fft.rfft(frames * window, n=self.n_fft, dim=-1)
         return values.transpose(-1, -2)
 
     def times(self, n: int, *, device=None, dtype=torch.float32) -> Tensor:
@@ -109,7 +155,8 @@ class STFTMap(nn.Module):
 
 class _FiniteKernelMap(nn.Module):
     """Valid cross-correlation with explicit conjugated analysis atoms."""
-    def _set_kernels(self, kernels: Tensor, frequencies: Tensor, stride: int, lag: Tensor):
+    def _set_kernels(self, kernels: Tensor, frequencies: Tensor, stride: int, lag: Tensor,
+                     channels: int = 1):
         if stride < 1:
             raise ValueError("stride must be positive.")
         self.stride = int(stride)
@@ -117,11 +164,18 @@ class _FiniteKernelMap(nn.Module):
         self.register_buffer("kernel_real", kernels.real.contiguous())
         self.register_buffer("kernel_imag", kernels.imag.contiguous())
         self.register_buffer("frequency", frequencies)
-        self.row_count = kernels.shape[0]
+        self.channels = int(channels)
+        if self.channels < 1 or kernels.shape[0] % self.channels:
+            raise ValueError("channels must divide the kernel row count.")
+        self.row_count = kernels.shape[0] // self.channels
         if self.learnable:
             # Bounds fix the sampled lag grid for every fit and its matched
             # frozen control. The grid follows module device/dtype, not a batch.
             self.register_buffer("_lag", lag, persistent=False)
+
+    @staticmethod
+    def _flatten_kernels(kernels: Tensor) -> Tensor:
+        return kernels.reshape(-1, kernels.shape[-1]) if kernels.ndim > 2 else kernels
 
     def _effective_kernels(self, x: Tensor):
         return self.kernel_real.to(x), self.kernel_imag.to(x)
@@ -131,10 +185,17 @@ class _FiniteKernelMap(nn.Module):
         length = 2*self.radius+1
         if n < length:
             raise ValueError(f"Measured signal needs at least {length} samples for the configured kernel support.")
-        signal = x.transpose(1, 2).reshape(b*c, 1, n)
         kernel_real, kernel_imag = self._effective_kernels(x)
-        real = F.conv1d(signal, kernel_real[:, None], stride=self.stride)
-        imag = F.conv1d(signal, kernel_imag[:, None], stride=self.stride)
+        if self.channels == 1:
+            signal = x.transpose(1, 2).reshape(b*c, 1, n)
+            real = F.conv1d(signal, kernel_real[:, None], stride=self.stride)
+            imag = F.conv1d(signal, kernel_imag[:, None], stride=self.stride)
+        else:
+            if c != self.channels:
+                raise ValueError("Input channel count differs from the configured per-channel operators.")
+            signal = x.transpose(1, 2)  # (b, c, n): grouped conv applies each channel's rows
+            real = F.conv1d(signal, kernel_real[:, None], stride=self.stride, groups=c)
+            imag = F.conv1d(signal, kernel_imag[:, None], stride=self.stride, groups=c)
         return torch.complex(real, imag).reshape(b, c, self.row_count, -1)
 
     def times(self, n: int, *, device=None, dtype=torch.float32) -> Tensor:
@@ -142,13 +203,15 @@ class _FiniteKernelMap(nn.Module):
 
 
 def _cwt_kernel(scales, lag, wavelet, omega0):
-    u = lag[None] / scales[:, None]
+    # Shape-agnostic: scales (R,) -> u (R,L); scales (C,R) -> u (C,R,L).
+    lag_col = lag.view((1,) * scales.ndim + (-1,))
+    u = lag_col / scales[..., None]
     if wavelet == "morlet":
         psi = math.pi**(-.25) * (torch.exp(1j*omega0*u) - math.exp(-omega0**2/2)) * torch.exp(-u.square()/2)
     else:
         psi = (2/(math.sqrt(3)*math.pi**.25)) * (1-u.square()) * torch.exp(-u.square()/2)
         psi = torch.complex(psi, torch.zeros_like(psi))
-    return psi.conj() / scales[:, None].sqrt()
+    return psi.conj() / scales[..., None].sqrt()
 
 
 class CWTMap(_FiniteKernelMap):
@@ -162,7 +225,8 @@ class CWTMap(_FiniteKernelMap):
     """
     def __init__(self, scales, wavelet: str = "morlet", omega0: float = 6.,
                  truncate: float = 4., stride: int = 1, *, learnable: bool = False,
-                 trainable: bool = True, scale_bounds=None):
+                 trainable: bool = True, scale_bounds=None, channels: int = 1,
+                 channel_jitter: float = 0.05):
         super().__init__()
         scales = _positive_vector(scales, "scales")
         if wavelet not in {"morlet", "mexican_hat"} or not math.isfinite(truncate) or truncate < 3:
@@ -173,21 +237,30 @@ class CWTMap(_FiniteKernelMap):
         if ((spectral_center+3)/(2*math.pi*scales) >= .5).any():
             raise ValueError("Wavelet scales place the main spectral support too near/above Nyquist.")
         self.learnable = _learning_mode(learnable, trainable)
+        init_scales = scales
         if self.learnable:
-            param, bounds = _bounded_initial(scales, scale_bounds, "CWT scales")
+            if channels == 1:
+                param, bounds = _bounded_initial(scales, scale_bounds, "CWT scales")
+            else:
+                param, bounds = _channel_initial(scales, scale_bounds, channels,
+                                                 float(channel_jitter), "CWT scales")
+                init_scales = _bounded_value(param, bounds)
+                if ((spectral_center+3)/(2*math.pi*init_scales) >= .5).any():
+                    raise ValueError("Channelized CWT initial scales violate Nyquist.")
             if (bounds[..., 0] <= 0).any() or ((spectral_center+3)/(2*math.pi*bounds[..., 0]) >= .5).any():
                 raise ValueError("CWT scale bounds violate positivity or Nyquist.")
             self.scale_parameter = nn.Parameter(param, requires_grad=trainable)
             self.register_buffer("scale_bounds", bounds)
             max_support_scale = float(bounds[..., 1].max())
         else:
-            if scale_bounds is not None:
-                raise ValueError("CWT scale_bounds require learnable=True.")
+            if scale_bounds is not None or channels != 1:
+                raise ValueError("CWT per-channel coordinates require learnable=True and scale_bounds.")
             max_support_scale = float(scales.max())
         radius = math.ceil(max_support_scale*truncate)
         lag = torch.arange(-radius, radius+1, dtype=torch.float64)
-        kernels = _cwt_kernel(scales, lag, wavelet, omega0)
-        self._set_kernels(kernels, spectral_center/(2*math.pi*scales), stride, lag)
+        kernels = _cwt_kernel(init_scales, lag, wavelet, omega0)
+        self._set_kernels(self._flatten_kernels(kernels), spectral_center/(2*math.pi*scales),
+                          stride, lag, channels)
         self.register_buffer("scales", scales)
         self.wavelet, self.omega0, self.truncate = wavelet, omega0, truncate
         self.coordinate_kind = "scale_samples_with_pseudo_frequency"
@@ -204,13 +277,15 @@ class CWTMap(_FiniteKernelMap):
         if not self.learnable:
             return super()._effective_kernels(x)
         kernels = _cwt_kernel(self.effective_scales(), self._lag, self.wavelet, self.omega0)
+        kernels = self._flatten_kernels(kernels)
         return kernels.real.to(x), kernels.imag.to(x)
 
 
 def _stockwell_kernel(f, lag, width_factor):
     sigma = width_factor/f
-    window = torch.exp(-.5*(lag[None]/sigma[:, None]).square())/(math.sqrt(2*math.pi)*sigma[:, None])
-    return window*torch.exp(-2j*math.pi*f[:, None]*lag[None])
+    lag_col = lag.view((1,) * f.ndim + (-1,))
+    window = torch.exp(-.5*(lag_col/sigma[..., None]).square())/(math.sqrt(2*math.pi)*sigma[..., None])
+    return window*torch.exp(-2j*math.pi*f[..., None]*lag_col)
 
 
 class StockwellMap(_FiniteKernelMap):
@@ -223,7 +298,8 @@ class StockwellMap(_FiniteKernelMap):
     """
     def __init__(self, frequencies, width_factor: float = 1., truncate: float = 4.,
                  stride: int = 1, *, learnable: bool = False,
-                 trainable: bool = True, frequency_bounds=None):
+                 trainable: bool = True, frequency_bounds=None, channels: int = 1,
+                 channel_jitter: float = 0.05):
         super().__init__()
         f = _positive_vector(frequencies, "frequencies")
         if (f >= .5).any() or width_factor <= 0 or truncate < 3 or not math.isfinite(width_factor+truncate):
@@ -232,21 +308,29 @@ class StockwellMap(_FiniteKernelMap):
         if (f+3/(2*math.pi*sigma) >= .5).any():
             raise ValueError("Configured S-transform spectral support approaches Nyquist.")
         self.learnable = _learning_mode(learnable, trainable)
+        init_f = f
         if self.learnable:
-            param, bounds = _bounded_initial(f, frequency_bounds, "Stockwell frequencies")
+            if channels == 1:
+                param, bounds = _bounded_initial(f, frequency_bounds, "Stockwell frequencies")
+            else:
+                param, bounds = _channel_initial(f, frequency_bounds, channels,
+                                                 float(channel_jitter), "Stockwell frequencies")
+                init_f = _bounded_value(param, bounds)
+                if (init_f*(1+3/(2*math.pi*width_factor)) >= .5).any():
+                    raise ValueError("Channelized Stockwell initial frequencies violate Nyquist.")
             if (bounds[..., 0] <= 0).any() or (bounds[..., 1]*(1+3/(2*math.pi*width_factor)) >= .5).any():
                 raise ValueError("Stockwell frequency bounds violate positivity or Nyquist.")
             self.frequency_parameter = nn.Parameter(param, requires_grad=trainable)
             self.register_buffer("frequency_bounds", bounds)
             max_sigma = float((width_factor / bounds[..., 0]).max())
         else:
-            if frequency_bounds is not None:
-                raise ValueError("Stockwell frequency_bounds require learnable=True.")
+            if frequency_bounds is not None or channels != 1:
+                raise ValueError("Stockwell per-channel coordinates require learnable=True and frequency_bounds.")
             max_sigma = float(sigma.max())
         radius = math.ceil(max_sigma*truncate)
         lag = torch.arange(-radius, radius+1, dtype=torch.float64)
-        kernels = _stockwell_kernel(f, lag, width_factor)
-        self._set_kernels(kernels, f, stride, lag)
+        kernels = _stockwell_kernel(init_f, lag, width_factor)
+        self._set_kernels(self._flatten_kernels(kernels), f, stride, lag, channels)
         self.width_factor, self.truncate = float(width_factor), float(truncate)
         self.coordinate_kind = "frequency_cycles_per_sample"
 
@@ -258,18 +342,27 @@ class StockwellMap(_FiniteKernelMap):
         if not self.learnable:
             return super()._effective_kernels(x)
         kernels = _stockwell_kernel(self.current_frequency(), self._lag, self.width_factor)
+        kernels = self._flatten_kernels(kernels)
         return kernels.real.to(x), kernels.imag.to(x)
 
     def coefficients(self, x: Tensor) -> Tensor:
         relative = super().coefficients(x)
         b = self.times(x.shape[1], device=x.device, dtype=x.dtype)
-        phase = torch.exp(-2j*math.pi*self.current_frequency().to(x)[:, None]*b[None])
-        return relative*phase[None, None]
+        f = self.current_frequency().to(x)
+        if f.ndim == 1:
+            phase = torch.exp(-2j*math.pi*f[:, None]*b[None])
+            return relative*phase[None, None]
+        phase = torch.exp(-2j*math.pi*f[..., None]*b[None, None])
+        return relative*phase[None]
 
 
 def _chirplet_kernel(f, rate, lag, sigma):
     env = math.pi**(-.25)/math.sqrt(sigma)*torch.exp(-.5*(lag/sigma).square())
-    return env[None]*torch.exp(-2j*math.pi*(f[:, None]*lag[None]+rate*lag.square()[None]/2))
+    env_col = env.view((1,) * f.ndim + (-1,))
+    lag_col = lag.view((1,) * f.ndim + (-1,))
+    rate_t = torch.as_tensor(rate, dtype=f.dtype)
+    rate_col = rate_t.reshape(rate_t.shape + (1,) * (f.ndim + 1 - rate_t.ndim))
+    return env_col*torch.exp(-2j*math.pi*(f[..., None]*lag_col+rate_col*lag_col.square()/2))
 
 
 class ChirpletMap(_FiniteKernelMap):
@@ -281,7 +374,8 @@ class ChirpletMap(_FiniteKernelMap):
     """
     def __init__(self, frequencies, window_sigma: float, chirp_rate: float = 0.,
                  truncate: float = 4., stride: int = 1, *, learnable: bool = False,
-                 trainable: bool = True, frequency_bounds=None, chirp_rate_bounds=None):
+                 trainable: bool = True, frequency_bounds=None, chirp_rate_bounds=None,
+                 channels: int = 1, channel_jitter: float = 0.05):
         super().__init__()
         f = _positive_vector(frequencies, "frequencies")
         if window_sigma <= 0 or truncate < 3 or not all(map(math.isfinite, [window_sigma, chirp_rate, truncate])):
@@ -291,9 +385,24 @@ class ChirpletMap(_FiniteKernelMap):
         if (f-spectral_margin <= 0).any() or (f+spectral_margin >= .5).any():
             raise ValueError("Chirplet instantaneous-frequency support crosses DC or Nyquist.")
         self.learnable = _learning_mode(learnable, trainable)
+        init_f, init_rate = f, chirp_rate
         if self.learnable:
-            fp, fb = _bounded_initial(f, frequency_bounds, "chirplet frequencies")
-            cp, cb = _bounded_initial(chirp_rate, chirp_rate_bounds, "chirplet chirp rate")
+            if channels == 1:
+                fp, fb = _bounded_initial(f, frequency_bounds, "chirplet frequencies")
+                cp, cb = _bounded_initial(chirp_rate, chirp_rate_bounds, "chirplet chirp rate")
+            else:
+                fp, fb = _channel_initial(f, frequency_bounds, channels,
+                                          float(channel_jitter), "chirplet frequencies")
+                cp, cb = _channel_initial(
+                    torch.tensor([float(chirp_rate)]),
+                    torch.as_tensor(chirp_rate_bounds, dtype=torch.float64).reshape(1, 2),
+                    channels, float(channel_jitter), "chirplet chirp rate")
+                cp = cp.reshape(channels)
+                init_f = _bounded_value(fp, fb)
+                init_rate = _bounded_value(cp, cb).reshape(channels)
+                margin_ch = init_rate.abs()*radius+3/(2*math.pi*window_sigma)
+                if (init_f-margin_ch[:, None] <= 0).any() or (init_f+margin_ch[:, None] >= .5).any():
+                    raise ValueError("Channelized chirplet initial support crosses DC or Nyquist.")
             extreme_rate = float(cb.abs().max())
             margin = extreme_rate*radius+3/(2*math.pi*window_sigma)
             if (fb[..., 0] <= margin).any() or (fb[..., 1] >= .5-margin).any():
@@ -302,11 +411,11 @@ class ChirpletMap(_FiniteKernelMap):
             self.register_buffer("frequency_bounds", fb)
             self.chirp_rate_parameter = nn.Parameter(cp, requires_grad=trainable)
             self.register_buffer("chirp_rate_bounds", cb)
-        elif frequency_bounds is not None or chirp_rate_bounds is not None:
-            raise ValueError("Chirplet parameter bounds require learnable=True.")
+        elif frequency_bounds is not None or chirp_rate_bounds is not None or channels != 1:
+            raise ValueError("Chirplet per-channel coordinates require learnable=True and bounds.")
         lag = torch.arange(-radius, radius+1, dtype=torch.float64)
-        kernels = _chirplet_kernel(f, chirp_rate, lag, window_sigma)
-        self._set_kernels(kernels, f, stride, lag)
+        kernels = _chirplet_kernel(init_f, init_rate, lag, window_sigma)
+        self._set_kernels(self._flatten_kernels(kernels), f, stride, lag, channels)
         self.window_sigma, self.chirp_rate, self.truncate = float(window_sigma), float(chirp_rate), float(truncate)
         self.coordinate_kind = ("center_frequency_cycles_per_sample_at_bounded_chirp_rate"
                                 if self.learnable else "center_frequency_cycles_per_sample_at_fixed_chirp_rate")
@@ -324,6 +433,7 @@ class ChirpletMap(_FiniteKernelMap):
             return super()._effective_kernels(x)
         kernels = _chirplet_kernel(self.current_frequency(), self.current_chirp_rate(),
                                    self._lag, self.window_sigma)
+        kernels = self._flatten_kernels(kernels)
         return kernels.real.to(x), kernels.imag.to(x)
 
 
@@ -360,16 +470,18 @@ class TimeFrequencyReadout(nn.Module):
 
 class TimeFrequencyBranch(nn.Module):
     """A concrete configured analysis plus its readout; no runtime registry."""
-    def __init__(self, kind: str, in_channels: int, transform: Mapping, readout: Mapping):
+    def __init__(self, kind: str, in_channels: int, transform: Mapping, readout: Mapping,
+                 channels: int = 1, channel_jitter: float = 0.05):
         super().__init__()
+        extra = {"channels": int(channels), "channel_jitter": float(channel_jitter)}
         if kind == "stft":
-            self.transform = STFTMap(**transform)
+            self.transform = STFTMap(**transform, **extra)
         elif kind == "cwt":
-            self.transform = CWTMap(**transform)
+            self.transform = CWTMap(**transform, **extra)
         elif kind == "stockwell":
-            self.transform = StockwellMap(**transform)
+            self.transform = StockwellMap(**transform, **extra)
         elif kind == "chirplet":
-            self.transform = ChirpletMap(**transform)
+            self.transform = ChirpletMap(**transform, **extra)
         else:
             raise ValueError(f"Unknown TF operator {kind!r}; supported: stft, cwt, stockwell, chirplet.")
         self.readout = TimeFrequencyReadout(self.transform.row_count, in_channels, **readout)
