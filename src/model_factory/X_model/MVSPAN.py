@@ -1777,5 +1777,35 @@ class Model(nn.Module):
             penalty = term if penalty is None else penalty + term
         return {"sensor_phi_anchor": self.sensor_phi_lambda * penalty}
 
+    def weight_decay_groups(self, encoder_weight_decay: float):
+        """AdamW parameter groups: selective weight decay (first factory use).
+
+        The decayed group holds exactly the weight matrices (never biases) of
+        the per-view encoders, the anchored coarse encoders, the spectral-conv
+        heads and the joint classification head stacks. Frontend physical
+        phi scalars, normalization, calibration gate and MoSPE routers stay at
+        weight_decay=0. The two groups partition this module's parameters.
+        """
+        decayed, seen = [], set()
+
+        def collect(root):
+            for sub in root.modules():
+                if isinstance(sub, (nn.Linear, nn.Conv1d)) and id(sub.weight) not in seen:
+                    seen.add(id(sub.weight))
+                    decayed.append(sub.weight)
+
+        classifier = self.classifier
+        collect(classifier.encoders)
+        collect(classifier.coarse_encoders)
+        for attr in ("head", "head_base", "head_joint", "heads"):
+            module = getattr(classifier, attr, None)
+            if module is not None:
+                collect(module)
+        rest = [p for p in self.parameters() if id(p) not in seen]
+        if len(decayed) + len(rest) != len(list(self.parameters())):
+            raise RuntimeError("weight decay groups must partition the parameters.")
+        return [{"params": decayed, "weight_decay": float(encoder_weight_decay)},
+                {"params": rest, "weight_decay": 0.0}]
+
     def descriptor_names(self) -> OrderedDict:
         return descriptor_names(self.in_channels, self.readout_mode, self.bins, active_views=self.active_views)

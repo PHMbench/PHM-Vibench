@@ -385,6 +385,16 @@ class Default_task(pl.LightningModule):
         lr = self.args_task.lr
         weight_decay = getattr(self.args_task, "weight_decay", 0.0)
 
+        # Selective decoupled weight decay: when the network exposes
+        # weight_decay_groups and encoder_weight_decay>0, AdamW consumes the
+        # model-declared parameter groups (encoders/heads decayed, physical
+        # phi/gate/routers at zero). This is the factory's first param-group
+        # path; every other configuration takes the historical branches below.
+        encoder_weight_decay = float(getattr(self.args_task, "encoder_weight_decay", 0.0) or 0.0)
+        groups_fn = getattr(self.network, "weight_decay_groups", None)
+        if optimizer_name == "adamw" and encoder_weight_decay > 0.0 and callable(groups_fn):
+            return torch.optim.AdamW(groups_fn(encoder_weight_decay), lr=lr)
+
         if optimizer_name == "adam":
             optimizer = torch.optim.Adam(
                 self.parameters(), lr=lr, weight_decay=weight_decay
