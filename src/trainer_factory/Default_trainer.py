@@ -153,6 +153,7 @@ def call_backs(args, path):
         # selected score.
         filename="model-{epoch:02d}-{step}",
         save_top_k=getattr(args, "save_top_k", 1),
+        save_last=getattr(args, "save_last", None),
         mode=mode,
         dirpath=path,
     )

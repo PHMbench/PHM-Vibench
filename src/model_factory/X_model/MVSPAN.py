@@ -351,11 +351,11 @@ class ExpertRouter(nn.Module):
 def _descriptor_summary(z: Tensor, eps: float) -> Tensor:
     """log-RMS and kurtosis of a raw descriptor row (pre asinh/normalization)."""
     centered = z - z.mean(dim=-1, keepdim=True)
-    rms = torch.log(z.square().mean(dim=-1) + eps)
+    log_rms = 0.5 * torch.log(z.square().mean(dim=-1) + eps)
     fourth = centered.pow(4).mean(dim=-1)
     var = centered.square().mean(dim=-1)
     kurtosis = fourth / (var.square() + eps)
-    return torch.stack((rms, kurtosis), dim=-1)
+    return torch.stack((log_rms, kurtosis), dim=-1)
 
 WAVEFORM_STATS = (
     "mean", "rms", "std", "absolute_mean", "peak_to_peak", "skewness",
@@ -1728,40 +1728,54 @@ class Model(nn.Module):
             mospe_summaries=self._mospe_summaries or None)
         return {**details, "features": features}
 
-    def _sensor_phi_families(self) -> list[Tensor]:
-        """Effective bounded coordinates per operator family as (C, N) tables."""
+    def frontend_coordinates(self) -> dict[str, Tensor]:
+        """Effective physical coordinates of the active bounded operators."""
         from .TSPN_tf_operators import CWTMap, ChirpletMap, STFTMap, StockwellMap
-        out = []
 
-        def add(value):
-            if value is None:
+        coordinates = {}
+
+        def add_bands(name, bands):
+            if bands is not None:
+                center, width = bands.parameters_in_frequency()
+                coordinates[f"{name}.center"] = center
+                coordinates[f"{name}.width"] = width
+
+        def add_transform(name, transform):
+            if not transform.learnable:
                 return
-            v = torch.as_tensor(value, dtype=torch.float32)
-            if v.ndim == 0:
-                v = v.reshape(1, 1)
-            elif v.ndim == 1:
-                v = v[None, :]
-            out.append(v)
+            if isinstance(transform, CWTMap):
+                coordinates[f"{name}.scale"] = transform.effective_scales()
+            elif isinstance(transform, STFTMap):
+                coordinates[f"{name}.window_exponent"] = transform.effective_window_exponent()
+            elif isinstance(transform, (StockwellMap, ChirpletMap)):
+                coordinates[f"{name}.frequency"] = transform.current_frequency()
+                if isinstance(transform, ChirpletMap):
+                    coordinates[f"{name}.chirp_rate"] = transform.current_chirp_rate()
 
         if self.wf is not None:
-            add(self.wf.effective_parameters())
-        if self.carrier is not None:
-            add(self.carrier.parameters_in_frequency()[0])
-            add(self.carrier.parameters_in_frequency()[1])
-        if self.modulation is not None:
-            add(self.modulation.parameters_in_frequency()[0])
-            add(self.modulation.parameters_in_frequency()[1])
-        for transform in self.transforms.values():
-            if isinstance(transform, CWTMap) and transform.learnable:
-                add(transform.effective_scales())
-            elif isinstance(transform, StockwellMap) and transform.learnable:
-                add(transform.current_frequency())
-            elif isinstance(transform, ChirpletMap) and transform.learnable:
-                add(transform.current_frequency())
-                add(transform.current_chirp_rate())
-            elif isinstance(transform, STFTMap) and transform.learnable:
-                add(transform.effective_window_exponent())
-        return out
+            coordinates["wavefilter"] = self.wf.effective_parameters()
+        add_bands("envelope.carrier", self.carrier)
+        add_bands("envelope.modulation", self.modulation)
+        for name, transform in self.transforms.items():
+            add_transform(name, transform)
+        for name, expert in self.mospe_expert_ops.items():
+            if isinstance(expert, BoundedWaveFilter):
+                coordinates[name] = expert.effective_parameters()
+            elif hasattr(expert, "carrier"):
+                add_bands(f"{name}.carrier", expert.carrier)
+                add_bands(f"{name}.modulation", expert.modulation)
+            else:
+                add_transform(name, expert)
+        return coordinates
+
+    def _sensor_phi_families(self) -> list[Tensor]:
+        channels = self.in_channels if self.sensor_phi else 1
+        tables = []
+        for name, value in self.frontend_coordinates().items():
+            if channels > 1 and (value.ndim == 0 or value.shape[0] != channels):
+                raise ValueError(f"{name}: expected one coordinate row per sensor")
+            tables.append(value.float().reshape(channels, -1))
+        return tables
 
     def consume_auxiliary_losses(self):
         """Cross-channel center anchoring for per-sensor phi (Default_task hook)."""
@@ -1778,19 +1792,16 @@ class Model(nn.Module):
         return {"sensor_phi_anchor": self.sensor_phi_lambda * penalty}
 
     def weight_decay_groups(self, encoder_weight_decay: float):
-        """AdamW parameter groups: selective weight decay (first factory use).
+        """Decay Linear weights in view encoders and classification heads.
 
-        The decayed group holds exactly the weight matrices (never biases) of
-        the per-view encoders, the anchored coarse encoders, the spectral-conv
-        heads and the joint classification head stacks. Frontend physical
-        phi scalars, normalization, calibration gate and MoSPE routers stay at
-        weight_decay=0. The two groups partition this module's parameters.
+        The spectral Conv1d kernels, operator coordinates, biases, calibration
+        and routing parameters belong to the zero-decay group.
         """
         decayed, seen = [], set()
 
         def collect(root):
             for sub in root.modules():
-                if isinstance(sub, (nn.Linear, nn.Conv1d)) and id(sub.weight) not in seen:
+                if isinstance(sub, nn.Linear) and id(sub.weight) not in seen:
                     seen.add(id(sub.weight))
                     decayed.append(sub.weight)
 

@@ -392,10 +392,15 @@ class Default_task(pl.LightningModule):
         # path; every other configuration takes the historical branches below.
         encoder_weight_decay = float(getattr(self.args_task, "encoder_weight_decay", 0.0) or 0.0)
         groups_fn = getattr(self.network, "weight_decay_groups", None)
-        if optimizer_name == "adamw" and encoder_weight_decay > 0.0 and callable(groups_fn):
-            return torch.optim.AdamW(groups_fn(encoder_weight_decay), lr=lr)
-
-        if optimizer_name == "adam":
+        if encoder_weight_decay > 0.0:
+            if optimizer_name != "adamw" or not callable(groups_fn):
+                raise ValueError("encoder_weight_decay requires AdamW and model parameter groups")
+            groups = groups_fn(encoder_weight_decay)
+            grouped = [id(p) for group in groups for p in group["params"]]
+            if len(grouped) != len(set(grouped)) or set(grouped) != {id(p) for p in self.parameters()}:
+                raise ValueError("Selective weight decay groups must partition the Task parameters")
+            optimizer = torch.optim.AdamW(groups, lr=lr)
+        elif optimizer_name == "adam":
             optimizer = torch.optim.Adam(
                 self.parameters(), lr=lr, weight_decay=weight_decay
             )
