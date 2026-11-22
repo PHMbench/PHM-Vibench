@@ -81,11 +81,12 @@ class Default_task(pl.LightningModule):
             self.gradient_constraint = FisherGradientConstraint(epsilon=float(epsilon))
 
         self.loss_name = normalize_loss_name(self.args_task.loss)
+        self.label_smoothing = float(getattr(self.args_task, "label_smoothing", 0.0) or 0.0)
         self.metric_names = validate_loss_metric_contract(
             self.loss_name,
             self.args_task.metrics,
         )
-        self.loss_fn = get_loss_fn(self.loss_name)
+        self.loss_fn = get_loss_fn(self.loss_name, label_smoothing=self.label_smoothing)
         self.metrics = get_metrics(
             self.metric_names,
             self.metadata,
@@ -431,15 +432,39 @@ class Default_task(pl.LightningModule):
             raise ValueError(f"不支持的优化器: {optimizer_name}")
 
         scheduler_config = getattr(self.args_task, "scheduler", None)
-        if (
-            not scheduler_config
-            or not isinstance(scheduler_config, dict)
-            or not scheduler_config.get("name")
-        ):
+        if isinstance(scheduler_config, str):
+            # v7.3 G1 contract form: `scheduler: "cosine"` selects the same
+            # registration as the historical {"name": ..., "options": ...}
+            # mapping with empty options; an empty string is a config error.
+            if not scheduler_config.strip():
+                raise ValueError(
+                    "task.scheduler must be a non-empty scheduler name or a "
+                    "mapping with a name"
+                )
+            scheduler_config = {"name": scheduler_config, "options": {}}
+        has_scheduler = bool(scheduler_config) and isinstance(scheduler_config, dict) \
+            and bool(scheduler_config.get("name"))
+
+        # Per-epoch linear warmup is defined for the cosine schedule only; a
+        # fractional, negative, or scheduler-less request fails here instead of
+        # being rounded or silently dropped.
+        raw_warmup = getattr(self.args_task, "warmup_epochs", 0) or 0
+        warmup_epochs = int(raw_warmup)
+        if warmup_epochs < 0 or warmup_epochs != raw_warmup:
+            raise ValueError(
+                f"task.warmup_epochs must be a non-negative integer, got {raw_warmup!r}."
+            )
+        if warmup_epochs and not has_scheduler:
+            raise ValueError("task.warmup_epochs requires task.scheduler to name a scheduler.")
+        if not has_scheduler:
             return optimizer
 
         scheduler_name = scheduler_config["name"].lower()
         scheduler_options = scheduler_config.get("options", {})
+        if warmup_epochs and scheduler_name != "cosine":
+            raise ValueError(
+                f"task.warmup_epochs is defined for the cosine scheduler only, got {scheduler_name!r}."
+            )
 
         if scheduler_name == "reduceonplateau":
             monitor_metric = getattr(self.args_task, "monitor", "val_total_loss")
@@ -472,11 +497,39 @@ class Default_task(pl.LightningModule):
                 "max_epochs",
                 100,
             )
-            scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-                optimizer,
-                T_max=scheduler_options.get("T_max", max_epochs),
-                eta_min=scheduler_options.get("eta_min", 0),
-            )
+            horizon = int(scheduler_options.get("T_max", max_epochs) or max_epochs)
+            eta_min = scheduler_options.get("eta_min", 0)
+            if warmup_epochs >= horizon:
+                raise ValueError(
+                    f"task.warmup_epochs={warmup_epochs} must leave at least one cosine epoch "
+                    f"below the annealing horizon T_max={horizon}."
+                )
+            if warmup_epochs == 0:
+                scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+                    optimizer,
+                    T_max=horizon,
+                    eta_min=eta_min,
+                )
+            else:
+                # Linear warmup from base_lr / warmup_epochs to base_lr over the
+                # first warmup_epochs epochs, then the unchanged cosine annealing
+                # over the remaining horizon; LinearLR reaches 1.0 exactly at the
+                # milestone, so the composite curve is continuous there.
+                warmup = torch.optim.lr_scheduler.LinearLR(
+                    optimizer,
+                    start_factor=1.0 / warmup_epochs,
+                    total_iters=warmup_epochs,
+                )
+                anneal = torch.optim.lr_scheduler.CosineAnnealingLR(
+                    optimizer,
+                    T_max=horizon - warmup_epochs,
+                    eta_min=eta_min,
+                )
+                scheduler = torch.optim.lr_scheduler.SequentialLR(
+                    optimizer,
+                    [warmup, anneal],
+                    milestones=[warmup_epochs],
+                )
         elif scheduler_name == "step":
             scheduler = torch.optim.lr_scheduler.StepLR(
                 optimizer,

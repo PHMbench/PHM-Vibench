@@ -3,6 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.nn as nn
 
 from src.model_factory.X_model.MVSPAN import (
     FeatureGatedClassifier,
@@ -100,6 +101,75 @@ def test_aligned_gate_neutral_init_parameter_parity_and_leave_self_out() -> None
     delta_direct = full_logits - direct_out["logits"]
     delta_ctx_given_direct = direct_out["logits"] - both_out["logits"]
     torch.testing.assert_close(delta_total, delta_direct + delta_ctx_given_direct, rtol=1e-6, atol=1e-6)
+
+
+def test_g2_star_bounded_calibration_identity_and_liveness() -> None:
+    views = ("identity", "envelope", "stft_short")
+    dims = expected_feature_dims(2, "fine", 4, active_views=views)
+    coarse_dims = expected_feature_dims(2, "coarse", 4, active_views=views)
+    features = {name: torch.randn(4, d) for name, d in dims.items()}
+    coarse = {name: torch.randn(4, d) for name, d in coarse_dims.items()}
+
+    torch.manual_seed(5)
+    baseline = FeatureGatedClassifier(dims, classes=4, gate_mode="none", coarse_dims=coarse_dims)
+    torch.manual_seed(5)
+    calibrated = FeatureGatedClassifier(
+        dims, classes=4, gate_mode="none", coarse_dims=coarse_dims, enable_g2_star=True
+    )
+
+    # The disabled arm keeps the affine-free LayerNorm; the enabled arm adds
+    # exactly two bounded calibration coordinates per coarse dimension.
+    assert all(
+        type(norm) is nn.LayerNorm and not norm.elementwise_affine
+        for norm in baseline.coarse_normalizers.values()
+    )
+    reference = baseline.state_dict()
+    candidate = calibrated.state_dict()
+    assert set(reference) < set(candidate)
+    assert all(torch.equal(value, candidate[name]) for name, value in reference.items())
+    assert set(candidate) - set(reference) == {
+        f"coarse_normalizers.{view}.{kind}"
+        for view in coarse_dims
+        for kind in ("scale_raw", "shift_raw")
+    }
+    torch.testing.assert_close(
+        calibrated(features, coarse_features=coarse),
+        baseline(features, coarse_features=coarse),
+        rtol=0,
+        atol=0,
+    )
+
+    # Step-0 gradients are live on every calibration coordinate (no zero-gated
+    # residual that first has to grow its own signal).
+    loss = torch.nn.functional.cross_entropy(
+        calibrated(features, coarse_features=coarse), torch.tensor([0, 1, 2, 3])
+    )
+    loss.backward()
+    calibration = {
+        name: p for name, p in calibrated.named_parameters() if "coarse_normalizers" in name
+    }
+    assert calibration
+    assert all(
+        p.grad is not None and p.grad.count_nonzero().item() > 0
+        for p in calibration.values()
+    )
+
+    # The tanh bounds keep the affine non-annihilating and the shift bounded.
+    with torch.no_grad():
+        for norm in calibrated.coarse_normalizers.values():
+            norm.scale_raw.fill_(12.0)
+            norm.shift_raw.fill_(-12.0)
+        limited = calibrated(features, coarse_features=coarse)
+    assert torch.isfinite(limited).all()
+    gamma, beta = calibrated.coarse_normalizers["stft_short"].effective_affine()
+    assert torch.allclose(gamma, torch.full_like(gamma, 1.85))
+    assert torch.allclose(beta, torch.full_like(beta, -0.5))
+
+
+def test_g2_star_requires_coarse_views() -> None:
+    dims = OrderedDict([("one", 5)])
+    with pytest.raises(ValueError, match="needs coarse_dims"):
+        FeatureGatedClassifier(dims, classes=3, enable_g2_star=True)
 
 
 def test_v6_1_aligned_st_spectral_contrast_preservation_and_parity() -> None:

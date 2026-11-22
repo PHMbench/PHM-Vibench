@@ -26,10 +26,23 @@ from .metric_loss import MatchingLoss
 from .prediction_loss import *  # noqa: F403 - historical prediction losses
 
 
-def get_loss_fn(loss_name: str) -> nn.Module:
-    """Return the explicitly configured loss implementation."""
+def get_loss_fn(loss_name: str, label_smoothing: float = 0.0) -> nn.Module:
+    """Return the explicitly configured loss implementation.
 
+    ``label_smoothing`` is defined for the CE loss only; any other positive
+    value fails here instead of silently smoothing a different objective.
+    """
+
+    smoothing = float(label_smoothing)
+    if not 0.0 <= smoothing < 1.0:
+        raise ValueError(
+            f"label_smoothing must lie in [0, 1), got {label_smoothing!r}."
+        )
     key = normalize_loss_name(loss_name)
+    if smoothing > 0.0 and key != "CE":
+        raise ValueError(
+            f"label_smoothing is defined for task.loss=CE only, got {loss_name!r}."
+        )
     loss_mapping = {
         "CE": nn.CrossEntropyLoss(),
         "MSE": nn.MSELoss(),
@@ -50,6 +63,8 @@ def get_loss_fn(loss_name: str) -> nn.Module:
         raise ValueError(
             f"Unsupported task loss {loss_name!r}. Available losses: {available}."
         )
+    if key == "CE" and smoothing > 0.0:
+        return nn.CrossEntropyLoss(label_smoothing=smoothing)
     return loss_mapping[key]
 
 

@@ -464,6 +464,41 @@ class StatBlockNormalizer(nn.Module):
         return torch.cat(outputs, dim=-1) if len(outputs) > 1 else outputs[0]
 
 
+class BoundedCoarseAffine(nn.Module):
+    """Tanh-bounded per-coordinate affine calibration of one coarse view (v7.3 G2).
+
+    The normalization stays the disabled arm's affine-free LayerNorm; on top of
+    it the coarse readout gains gamma = 1 + GAIN_BOUND * tanh(w) and
+    beta = BIAS_BOUND * tanh(b). Both parameters start at the exact identity
+    (zeros, a deterministic draw that leaves the baseline RNG stream and the
+    switch-off state dictionary bit-identical to v7.2), yet every coordinate is
+    live immediately: the first optimizer step moves w/b and the change acts on
+    the existing O(1) coarse descriptors, instead of first having to grow a new
+    residual signal from zero. The bounds mirror the AC gate's non-destructive
+    range: gamma in [0.15, 1.85] cannot annihilate a view or explode early, and
+    beta stays within half the unit-variance normalized spread.
+    """
+    GAIN_BOUND = 0.85
+    BIAS_BOUND = 0.5
+
+    def __init__(self, dim: int, eps: float = 1e-5):
+        super().__init__()
+        if type(dim) is not int or dim < 1:
+            raise ValueError("BoundedCoarseAffine needs a positive integer width.")
+        self.dim = dim
+        self.eps = float(eps)
+        self.scale_raw = nn.Parameter(torch.zeros(dim))
+        self.shift_raw = nn.Parameter(torch.zeros(dim))
+
+    def effective_affine(self) -> tuple[Tensor, Tensor]:
+        return (1.0 + self.GAIN_BOUND * torch.tanh(self.scale_raw),
+                self.BIAS_BOUND * torch.tanh(self.shift_raw))
+
+    def forward(self, x: Tensor) -> Tensor:
+        gamma, beta = self.effective_affine()
+        return F.layer_norm(x, (self.dim,), eps=self.eps) * gamma + beta
+
+
 class AlignedCrossViewGate(nn.Module):
     """Coordinate-aligned, leave-self-out cross-view residual gate.
 
@@ -993,6 +1028,10 @@ class FeatureGatedClassifier(nn.Module):
       with smooth non-destructive bounded gain `w = 1 + gate_gain * tanh(G(u)/temp)`.
     - `descriptor_norm='view'` (v5 default) or `'stat'` (v6 per-statistic affine-free
       LayerNorm when `layout_specs` are supplied).
+    - `enable_g2_star=True` (v7.3): the per-view coarse normalizers of the
+      anchored_ms readout become `BoundedCoarseAffine` calibrations; the fine
+      path, AC gate and view set are untouched, and the disabled arm is
+      bit-identical to the v7.2 baseline.
     """
     def __init__(
         self,
@@ -1023,6 +1062,7 @@ class FeatureGatedClassifier(nn.Module):
         freq_pool_kernel: int = 0,
         mospe_views: Sequence[str] = (),
         spec_conv: bool = False,
+        enable_g2_star: bool = False,
     ):
         super().__init__()
         if type(classes) is not int or classes < 2 or not feature_dims:
@@ -1074,6 +1114,9 @@ class FeatureGatedClassifier(nn.Module):
         # same RNG seed, joint modes start from identical encoder/head weights.
         d_min = min(self.feature_dims.values())
         self.coarse_dims = dict(coarse_dims) if coarse_dims else {}
+        self.enable_g2_star = bool(enable_g2_star)
+        if self.enable_g2_star and not self.coarse_dims:
+            raise ValueError("enable_g2_star calibrates the anchored_ms coarse branch and needs coarse_dims.")
         self.view_droppath = {k: float(v) for k, v in (view_droppath or {}).items()}
         self.tf_band_pool = int(tf_band_pool)
         self.loss_gated = bool(loss_gated_droppath)
@@ -1145,8 +1188,14 @@ class FeatureGatedClassifier(nn.Module):
             return nn.Sequential(first, nn.GELU(), nn.Linear(2 * e, e), nn.GELU())
 
         self.encoders = nn.ModuleDict({name: enc(name, d, True) for name, d in enc_input.items()})
+        # G2 swaps in the bounded affine only under its explicit switch; the
+        # disabled arm keeps the exact affine-free LayerNorm modules (and their
+        # empty state-dict footprint) of the v7.2 baseline. Neither constructor
+        # consumes RNG, so the shared init stream is identical in both arms.
         self.coarse_normalizers = nn.ModuleDict(
-            {name: nn.LayerNorm(dim, elementwise_affine=False) for name, dim in self.coarse_dims.items()})
+            {name: (BoundedCoarseAffine(dim) if self.enable_g2_star
+                    else nn.LayerNorm(dim, elementwise_affine=False))
+             for name, dim in self.coarse_dims.items()})
         self.coarse_encoders = nn.ModuleDict({name: enc(name, dim, False) for name, dim in self.coarse_dims.items()})
         head_in = J * e * (2 if self.coarse_dims else 1)
         if fusion == "joint":
@@ -1605,6 +1654,9 @@ class Model(nn.Module):
             with torch.no_grad():
                 probe = self._extract_coarse(torch.zeros(2, 4096, self.in_channels))
             coarse_dims = {k: int(v.shape[1]) for k, v in probe.items()}
+        self.enable_g2_star = bool(getattr(args, "enable_g2_star", False))
+        if self.enable_g2_star and not self._anchored:
+            raise ValueError("enable_g2_star calibrates the anchored_ms coarse branch; declare readout_mode=anchored_ms.")
         self.classifier = FeatureGatedClassifier(
             self.feature_dims, self.classes,
             width_base=getattr(args, "width_base", 16),
@@ -1631,6 +1683,7 @@ class Model(nn.Module):
             layout_specs=self.layout_specs,
             mospe_views=(self.mospe_views if self.mospe > 1 else ()),
             spec_conv=bool(getattr(args, "spec_conv", False)),
+            enable_g2_star=self.enable_g2_star,
         )
         self.enable_f1_star = bool(getattr(args, "enable_f1_star", False))
         self.enable_f3_star = bool(getattr(args, "enable_f3_star", False))
