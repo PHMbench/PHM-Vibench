@@ -359,18 +359,27 @@ class data_factory:
         train_sampler = self.get_sampler(mode='train')
         val_sampler = self.get_sampler(mode='val')
         test_sampler = self.get_sampler(mode='test') if self.test_dataset is not None else None
+        train_collate = val_collate = None
+        num_workers = self.args_data.num_workers
+        if (self.args_task.type, getattr(self.args_task, 'name', None)) == ('DG', 'tii_joint'):
+            num_workers = 0
+            from functools import partial
+            from .tii_sampling import collate_source_windows
+            train_collate = partial(collate_source_windows, mode='train')
+            val_collate = partial(collate_source_windows, mode='val')
 
         self.train_loader = DataLoader(self.train_dataset,
                                 #   batch_size=self.args_data.batch_size,
                                          batch_sampler = train_sampler,
                                         #  shuffle=True,
-                                         num_workers=self.args_data.num_workers,)
-                                        #  collate_fn=debug_collate_fn)
+                                         num_workers=num_workers,
+                                         collate_fn=train_collate,)
         self.val_loader = DataLoader(self.val_dataset,
                                 #  batch_size=self.args_data.batch_size,
                                         batch_sampler = val_sampler,
                                         # shuffle=False,
-                                        num_workers=self.args_data.num_workers,)
+                                        num_workers=num_workers,
+                                        collate_fn=val_collate,)
         self.test_loader = DataLoader(self.test_dataset,
                                 #  batch_size=self.args_data.batch_size,
                                         batch_sampler = test_sampler,

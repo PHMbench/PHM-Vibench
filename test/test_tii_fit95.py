@@ -212,7 +212,7 @@ def task_fixture(root):
             for i in range(n):windows.append(dict(dataset=s,recording_id=rec[i],group=item['group'][i],role=role,
                 file_id=fid[i],channel=0,window_start=0,window_end=2,true_label=i%2))
     factory=NS(window_inventory=[{k:v for k,v in w.items() if k!='true_label'} for w in windows],
-               train_dataset=NS(sources=sources),val_dataset=val)
+               train_dataset=NS(sources=sources),val_loader=val)
     pd.DataFrame(windows).to_csv(root/'expected_source_windows.csv',index=False)
     (root/'local_class_map.json').write_text(json.dumps({'1':[0,1],'2':[0,1]}))
     net=TinyNet(metadata)

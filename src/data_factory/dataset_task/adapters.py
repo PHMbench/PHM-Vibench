@@ -23,6 +23,9 @@ DATASET_ADAPTERS: dict[tuple[str, str], DatasetAdapterSpec] = {
     ("Default_task", "ID_task"): DatasetAdapterSpec(
         "src.data_factory.dataset_task.ID.Classification_dataset"
     ),
+    ("DG", "tii_joint"): DatasetAdapterSpec(
+        "src.data_factory.dataset_task.DG.tii_joint_dataset"
+    ),
     ("DG", "classification"): DatasetAdapterSpec(
         "src.data_factory.dataset_task.DG.Classification_dataset"
     ),

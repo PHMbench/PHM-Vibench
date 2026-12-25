@@ -90,6 +90,9 @@ def Get_sampler(args_task, args_data, dataset, mode="train"):
 
     _require_metadata_coverage(dataset)
     task_type = args_task.type
+    if (task_type, getattr(args_task, 'name', None)) == ('DG', 'tii_joint'):
+        from ..tii_sampling import SourceBatchSampler
+        return SourceBatchSampler(dataset, args_data, mode)
 
     if task_type == "GFS":
         return _get_gfs_sampler(args_task, args_data, dataset, mode)

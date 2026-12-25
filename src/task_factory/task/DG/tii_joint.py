@@ -327,7 +327,7 @@ class task(pl.LightningModule):
         by_source = {s: [r for r in factory.window_inventory
                          if r['dataset'] == s and r['role'] == role] for s in self.sources}
         if role == 'source_val':
-            batches = factory.val_dataset
+            batches = factory.val_loader
         else:
             batches = []
             for source, windows in factory.train_dataset.sources.items():
