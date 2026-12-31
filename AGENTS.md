@@ -1,7 +1,9 @@
-# Working on PHMFactory
+# Working on PHM-Vibench
 
-Read [CORE.md](CORE.md) for project invariants and [CONTRIBUTING.md](CONTRIBUTING.md)
-for change and branch rules. [README.md](README.md) is the user entrypoint. Read only the
+Read [PRINCIPLES.md](PRINCIPLES.md) (superseding [CORE.md](CORE.md)) for kernel invariants,
+[PHMbench Organization Principles](https://github.com/PHMbench/.github/blob/main/PRINCIPLES.md) and
+[Community Goals](https://github.com/PHMbench/.github/blob/main/GOALS.md) for cross-repository governance,
+and [CONTRIBUTING.md](CONTRIBUTING.md) for change and branch rules. [README.md](README.md) is the user entrypoint. Read only the
 module READMEs relevant to the current task, not every guide in the repository.
 
 ## Establish the task and working state

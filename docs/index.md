@@ -26,7 +26,9 @@ runtime or user guidance.
 
 ## Development
 
-- [Core contract](../CORE.md)
+- [Kernel design principles (`P7`–`P11`)](../PRINCIPLES.md) (superseding [Core contract](../CORE.md))
+- [Heterogeneous state & modular dataflow specification](STATE_DATAFLOW_SPEC.md)
+- [5D modular validation matrix (`Pipeline × Data × Model × Task × Loss`)](VALIDATION_MATRIX_5D.md)
 - [Contributing](../CONTRIBUTING.md)
 - [Developer guide](developer_guide.md)
 - [Testing](testing.md)
@@ -89,7 +91,7 @@ plans are preserved by Git history rather than kept beside current user document
 | First complete run | `docs/quickstart.md` |
 | Installation | `docs/installation.md` |
 | Configuration semantics | `configs/README.md` |
-| Scientific and engineering constraints | `CORE.md` |
+| Scientific and engineering constraints | `PRINCIPLES.md` (`CORE.md` redirect) |
 | Maintained config inventory | `configs/config_registry.csv` |
 | Current limitations | `KNOWN_LIMITATIONS.md` |
 | Version history | `CHANGELOG.md`, `doc/` |
