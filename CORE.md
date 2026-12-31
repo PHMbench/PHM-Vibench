@@ -1,4 +1,4 @@
-# PHMFactory Core Contract (Compatibility Redirect)
+# PHM-Vibench Core Contract (Compatibility Redirect)
 
 The foundational experiment-tuple contract
 
@@ -10,7 +10,7 @@ together with all intra-framework falsifiable decision rules (`P7`–`P11`: 4D z
 
 - **Kernel Design Principles (`P7`–`P11`)**: [PRINCIPLES.md](PRINCIPLES.md)
 - **Organization-Wide Charter (`P1`–`P6`)**: [PHMbench/.github/PRINCIPLES.md](https://github.com/PHMbench/.github/blob/main/PRINCIPLES.md)
-- **Heterogeneous State & Dataflow Specification**: [docs/STATE_DATAFLOW_SPEC.md](docs/STATE_DATAFLOW_SPEC.md)
+- **Heterogeneous State & Dataflow Contract**: [docs/STATE_DATAFLOW_SPEC.md](docs/STATE_DATAFLOW_SPEC.md)
 - **5D Modular Validation Matrix**: [docs/VALIDATION_MATRIX_5D.md](docs/VALIDATION_MATRIX_5D.md)
 - **User Entrypoint & Quickstart**: [README.md](README.md) and [docs/quickstart.md](docs/quickstart.md)
 

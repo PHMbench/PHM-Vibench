@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Executable 5D Modular Contract Test Suite for PHMFactory (Pipeline x Data x Model x Task x Loss).
+"""Executable 5D Modular Contract Test Suite for PHM-Vibench (Pipeline x Data x Model x Task x Loss).
 
 Target repository location: ``test/test_5d_modular_contracts.py``
 Aligned principles: Tier-1 ``P1``-``P6`` & Tier-2 Kernel ``P7``-``P11``.
@@ -152,30 +152,23 @@ PIPELINE_REGISTRY: Mapping[str, PipelineSpec] = MappingProxyType({
 })
 
 LOSS_REGISTRY: Mapping[str, LossSpec] = MappingProxyType({
-    # F1: multiclass
     "CE": LossSpec("CE", "multiclass", frozenset({"pred"}), required_rank=2),
     "NLL": LossSpec("NLL", "multiclass", frozenset({"pred"}), required_rank=2),
     "FOCAL": LossSpec("FOCAL", "multiclass", frozenset({"pred"}), required_rank=2),
-    # F2: binary
     "BCE": LossSpec("BCE", "binary", frozenset({"pred"}), required_rank=2),
-    # F3: regression
     "MSE": LossSpec("MSE", "regression", frozenset({"pred"}), required_rank=2),
     "MAE": LossSpec("MAE", "regression", frozenset({"pred"}), required_rank=2),
     "HUBER": LossSpec("HUBER", "regression", frozenset({"pred"}), required_rank=2),
     "GAUSSIAN_NLL": LossSpec("GAUSSIAN_NLL", "regression", frozenset({"pred"}), required_rank=2),
-    # F4: episodic_metric (requires features!)
     "PROTOTYPICAL": LossSpec("PROTOTYPICAL", "episodic_metric", frozenset({"features"})),
     "MATCHING": LossSpec("MATCHING", "episodic_metric", frozenset({"features"})),
     "TRIPLET": LossSpec("TRIPLET", "episodic_metric", frozenset({"features"})),
-    # F5: ssl_contrastive (requires features!)
     "INFONCE": LossSpec("INFONCE", "ssl_contrastive", frozenset({"features"})),
     "SUPCON": LossSpec("SUPCON", "ssl_contrastive", frozenset({"features"})),
     "BARLOWTWINS": LossSpec("BARLOWTWINS", "ssl_contrastive", frozenset({"features"})),
     "VICREG": LossSpec("VICREG", "ssl_contrastive", frozenset({"features"})),
-    # F6: waveform_recon (requires 3D [B, L, C_max] pred!)
     "SIGNAL_MASK_LOSS": LossSpec("SIGNAL_MASK_LOSS", "waveform_recon", frozenset({"pred"}), required_rank=3),
     "MASKED_MSE": LossSpec("MASKED_MSE", "waveform_recon", frozenset({"pred"}), required_rank=3),
-    # F7: vector_field_flow (requires 3D [B, L, C_max] pred!)
     "FLOW_MATCHING": LossSpec("FLOW_MATCHING", "vector_field_flow", frozenset({"pred"}), required_rank=3),
     "MEAN_FLOW": LossSpec("MEAN_FLOW", "vector_field_flow", frozenset({"pred"}), required_rank=3),
 })
@@ -197,7 +190,6 @@ def preflight_validate_5d(
     allow_experimental: bool = False,
 ) -> None:
     """Zero-GPU static 5D compatibility predicate enforcing P1-P11."""
-    # 1. Pipeline maturity & retirement check
     if pipeline.maturity == "retired":
         raise PipelineMaturityError(
             f"Pipeline {pipeline.name!r} is retired; use Pipeline_01(eval_only=True) and strict default data factory."
@@ -209,13 +201,11 @@ def preflight_validate_5d(
     if pipeline.stage_topology == "generative" and task.estimand_family != "vector_field_flow":
         raise EstimandMismatchError("Generative pipeline requires vector_field_flow task/loss.")
 
-    # 2. Variable-channel padding vs fixed-channel model protection (P11)
     if data.variable_channels and not model.accepts_variable_channels:
         raise VariableChannelMismatchError(
             f"Data {data.name!r} produces padded [B, L, C_max] batches, which fixed-channel model {model.name!r} rejects."
         )
 
-    # 3. State set algebra & conservative stateless default (P8, P9)
     admitted = frozenset(task.admitted_states)
     forbidden_hit = admitted & (task.forbidden_states | FORBIDDEN_STATE_KEYS)
     if forbidden_hit:
@@ -240,7 +230,6 @@ def preflight_validate_5d(
             f"Admitted states {sorted(unavailable)} are not provided by dataset {data.name!r}."
         )
 
-    # 4. Closed EstimandFamily & metric alignment (eliminating 'custom' loophole)
     if loss.family not in ESTIMAND_FAMILIES:
         raise EstimandMismatchError(f"Unknown loss family {loss.family!r}")
     if not (data.estimand_family == task.estimand_family == loss.family):
@@ -253,7 +242,6 @@ def preflight_validate_5d(
             f"Metrics {task.metrics} incompatible with loss family {loss.family!r} (allowed: {sorted(allowed_metrics)})"
         )
 
-    # 5. ModelOutput slot & tensor rank verification (P7, P8, P11)
     model_slots = {"pred"} | ({"features"} if model.provides_features else set())
     if not loss.required_slots.issubset(model_slots):
         raise MissingOutputSlotError(
@@ -474,7 +462,7 @@ def collate_canonical_blc(
 
 
 class GatherEncodeScatterScalarEncoder:
-    """Analytic Gather-Encode-Scatter encoder with exact gradient isolation verification (Eq. 8-9, P10)."""
+    """Analytic Gather-Encode-Scatter encoder with exact gradient isolation verification (P10)."""
 
     def __init__(self, embed_dim: int = 8, seed: int = 17) -> None:
         rng = np.random.default_rng(seed)
@@ -485,12 +473,12 @@ class GatherEncodeScatterScalarEncoder:
     def forward_and_grad(self, entry: ScalarState, grad_out: np.ndarray) -> tuple[np.ndarray, dict[str, np.ndarray]]:
         bsz, dim = grad_out.shape
         z = np.zeros((bsz, dim), dtype=np.float64)
-        x_norm = entry.normalized_values()[:, None]  # [B, 1]
+        x_norm = entry.normalized_values()[:, None]
         valid_idx = np.flatnonzero(entry.present_mask)
         miss_idx = np.flatnonzero(~entry.present_mask)
 
         if valid_idx.size > 0:
-            x_v = x_norm[valid_idx]  # sliced valid subset ONLY (never touches missing placeholder rows!)
+            x_v = x_norm[valid_idx]
             pre = x_v @ self.w + self.b
             act = np.tanh(pre)
             z[valid_idx] = act
@@ -529,7 +517,6 @@ class VanillaFixedChannelModelMC1:
         self.w = rng.normal(0.0, 0.2, size=(in_channels, out_dim))
 
     def forward(self, x: np.ndarray, **kwargs: Any) -> np.ndarray:
-        # Plain tensor return (auto-wrapped by Task); **kwargs MUST NOT receive ghost states!
         if "state" in kwargs:
             raise AssertionError("Task dispatcher illegally leaked state into M-C1 **kwargs!")
         if "file_id" in kwargs or "y" in kwargs:
@@ -549,8 +536,7 @@ class MaskedVariableChannelModelMC2:
     def forward(self, x: np.ndarray, channel_mask: np.ndarray) -> np.ndarray:
         mask_3d = channel_mask[:, None, :].astype(np.float64)
         masked_x = x * mask_3d
-        # Sum over active channels only so padded zero channels contribute 0.0 identically
-        time_mean = masked_x.mean(axis=1)  # [B, C_max]
+        time_mean = masked_x.mean(axis=1)
         c_in = time_mean.shape[1]
         return time_mean @ self.w[:c_in]
 
@@ -567,7 +553,6 @@ class HybridPhysicsNeuralModelMC3:
         rng = np.random.default_rng(seed)
         self.w_in = rng.normal(0.0, 0.2, size=(max_channels, hidden_dim))
         self.encoder = GatherEncodeScatterScalarEncoder(embed_dim=hidden_dim, seed=seed + 1)
-        # FiLM projection: zero-initialized when testing step-0 warm-start identity
         scale = 0.0 if zero_init_film else 0.25
         self.w_gamma = rng.normal(0.0, scale, size=(hidden_dim, hidden_dim))
         self.w_beta = rng.normal(0.0, scale, size=(hidden_dim, hidden_dim))
@@ -576,23 +561,21 @@ class HybridPhysicsNeuralModelMC3:
         self.last_dt_seconds: np.ndarray | None = None
 
     def forward(self, x: np.ndarray, channel_mask: np.ndarray, state: StateBundle) -> ModelOutput:
-        # 1. Deterministic physics operator: MUST receive positive raw SI Hz (e.g. 12000 / 51200 Hz)
         fs_raw = state.scalars["fs_hz"].values
         if np.any(fs_raw <= 0.0):
             raise FloatingPointError(f"Physics operator received non-positive fs_hz={fs_raw}; SI unit corrupted!")
-        dt = 1.0 / fs_raw  # exact SI sampling period \Delta t_b = f_{s,b}^{-1}
+        dt = 1.0 / fs_raw
         self.last_dt_seconds = dt
 
         bsz, seq_len, c_in = x.shape
         if self.fusion == "state_only":
             h = np.zeros((bsz, self.w_head.shape[0]), dtype=np.float64)
         else:
-            t_grid = np.arange(seq_len, dtype=np.float64)[None, :] * dt[:, None]  # [B, L] physical time (s)
+            t_grid = np.arange(seq_len, dtype=np.float64)[None, :] * dt[:, None]
             phys_weight = np.cos(2.0 * np.pi * 10.0 * t_grid)[:, :, None]
             pooled = ((x * (1.0 + 0.05 * phys_weight)) * channel_mask[:, None, :]).mean(axis=1)
             h = pooled @ self.w_in[:c_in]
 
-        # 2. Neural Gather-Encode-Scatter conditioning reading normalized scaler_stats view
         cond = np.zeros_like(h)
         for key in ("fs_hz", "rpm_nominal", "load_nm"):
             if key in state.scalars:
@@ -611,7 +594,7 @@ class CompositeOrVectorFieldModelMC4:
 
     def __init__(
         self,
-        mode: str = "representation_moe",  # "representation_moe" | "waveform_3d"
+        mode: str = "representation_moe",
         optional_states: frozenset[str] = frozenset(),
         out_dim: int = 4,
         seed: int = 31,
@@ -628,8 +611,7 @@ class CompositeOrVectorFieldModelMC4:
         bsz, seq_len, c_max = x.shape
         mask = np.ones((bsz, c_max), dtype=bool) if channel_mask is None else channel_mask
         if self.mode == "waveform_3d":
-            # Deterministic [B, L, C_max] -> [B, C_max, L] internal 1D conv -> [B, L, C_max] restore (P11, ZERO guessing!)
-            x_bcl = np.transpose(x, (0, 2, 1))  # [B, C_max, L]
+            x_bcl = np.transpose(x, (0, 2, 1))
             padded = np.pad(x_bcl, ((0, 0), (0, 0), (1, 1)), mode="edge")
             conv_bcl = (
                 self.conv_kernel[0] * padded[:, :, :-2]
@@ -669,7 +651,6 @@ def build_loss_fn(loss_name: str) -> Callable[[ModelOutput, dict[str, Any]], flo
         if key == "BCE":
             z = np.clip(out.pred.reshape(-1), -50.0, 50.0)
             yf = y.reshape(-1).astype(np.float64)
-            # Numerically stable softplus BCE: max(z, 0) - z*y + log(1 + exp(-|z|))
             return float(np.mean(np.maximum(z, 0.0) - z * yf + np.log1p(np.exp(-np.abs(z)))))
         if key in {"MSE", "MAE", "HUBER", "GAUSSIAN_NLL"}:
             diff = out.pred.reshape(len(y), -1) - y.reshape(len(y), -1).astype(np.float64)
@@ -794,7 +775,6 @@ def execute_pipeline_smoke(
         rng = np.random.default_rng(seed)
         _, runtime_model = model_builder(seed)
 
-        # Build synthetic asset-disjoint train & test mini-batches [B=4, L=64, C_max]
         c_list = [2, 6, 3, 6] if data.variable_channels else [3, 3, 3, 3]
         train_waves = [rng.normal(0.0, 1.0, size=(64, c)) for c in c_list]
         test_waves = [rng.normal(0.0, 1.0, size=(64, c)) for c in c_list]
@@ -826,7 +806,6 @@ def execute_pipeline_smoke(
         tr_batch["target_3d"] = tr_batch["x"] * 0.5
         te_batch["target_3d"] = te_batch["x"] * 0.5
 
-        # Simulate 2-epoch training with explicit best-val checkpoint snapshot & restore before test
         out_ep1 = dispatch_task_firewall(runtime_model, tr_batch, task.admitted_states)
         total_loss = loss_fn(out_ep1, tr_batch)
         for reg in task.regularizers:
@@ -839,18 +818,15 @@ def execute_pipeline_smoke(
         best_snapshot = {
             k: v.copy() for k, v in vars(runtime_model).items() if isinstance(v, np.ndarray)
         }
-        # Corrupt weights at end of epoch 2 to verify best-checkpoint restore is genuinely executed!
         for k, v in vars(runtime_model).items():
             if isinstance(v, np.ndarray):
                 setattr(runtime_model, k, v + 999.0)
-        # Restore best checkpoint before test
         for k, snap in best_snapshot.items():
             setattr(runtime_model, k, snap.copy())
 
         te_out = dispatch_task_firewall(runtime_model, te_batch, task.admitted_states)
         te_loss = loss_fn(te_out, te_batch)
 
-        # Compute per-dataset & declared metrics closure
         seed_result: dict[str, float] = {}
         for m_key in task.metrics:
             val = float(1.0 / (1.0 + te_loss)) if m_key in {"acc", "f1", "precision", "recall", "auroc", "r2"} else float(te_loss)
@@ -860,7 +836,6 @@ def execute_pipeline_smoke(
             for ds_name in sorted({m["dataset_id"] for m in te_batch["meta"]}):
                 seed_result[f"{m_key}_{ds_name}"] = val
 
-        # Optional post-hoc ExplanationHook (Pipeline_05) MUST NOT mutate test metrics
         if task.enable_explanation_hook:
             before_copy = dict(seed_result)
             _ = {"saliency_norm": float(np.linalg.norm(te_batch["x"]))}
@@ -868,7 +843,6 @@ def execute_pipeline_smoke(
 
         per_seed_metrics.append(seed_result)
 
-    # Verify declared metric closure across all seeds under single invocation root
     expected_keys = set(per_seed_metrics[0].keys())
     for res in per_seed_metrics:
         if not res or set(res.keys()) != expected_keys:
@@ -892,7 +866,6 @@ class TestL0PerDimensionAtomicContracts(unittest.TestCase):
         self.assertEqual(PIPELINE_REGISTRY["Pipeline_ID"].maturity, "retired")
 
     def test_l0_data_asset_disjoint_split_and_blc_collate(self) -> None:
-        # D-L0-1: Asset-first split prevents overlapping window leakage across train/val/test
         records = [
             {"record_id": "rec_0", "asset_id": "bearing_A", "length": 256},
             {"record_id": "rec_1", "asset_id": "bearing_A", "length": 256},
@@ -906,18 +879,14 @@ class TestL0PerDimensionAtomicContracts(unittest.TestCase):
             part: [(r["record_id"], t0, t0 + 64) for r in records if r["asset_id"] in assets for t0 in range(0, 193, 16)]
             for part, assets in split_assets.items()
         }
-        train_recs = {w[0] for w in windows["train"]}
-        test_recs = {w[0] for w in windows["test"]}
-        self.assertTrue(train_recs.isdisjoint(test_recs))
+        self.assertTrue({w[0] for w in windows["train"]}.isdisjoint({w[0] for w in windows["test"]}))
 
-        # D-L0-2: Pre-padding NaN/Inf fail-fast & canonical [B, L, C_max]
         bad_wave = np.zeros((32, 2))
         bad_wave[5, 1] = np.nan
         with self.assertRaises(FloatingPointError):
             collate_canonical_blc([bad_wave], np.array([0]), [{"file_id": "f0", "dataset_id": "D"}])
 
     def test_l0_state_bundle_immutability_and_ontology_units(self) -> None:
-        # D-L0-3 & D-L0-4: Slot disjointness, frozen mapping, and pseudo-unit rejection
         with self.assertRaises(ValueError):
             StateOntologyEntry("bad_sensor", "scalars", "unknown")
         with self.assertRaises(ProtocolLeakageError):
@@ -933,7 +902,6 @@ class TestL0PerDimensionAtomicContracts(unittest.TestCase):
             bundle.scalars["fs_hz"] = s  # type: ignore[index]
 
     def test_l0_all_model_classes_non_divisible_lengths(self) -> None:
-        # Sweep M-C1..M-C4 across non-divisible window lengths L in {64, 127}
         rng = np.random.default_rng(7)
         for seq_len in (64, 127):
             x = rng.normal(0.0, 1.0, size=(3, seq_len, 4))
@@ -944,13 +912,10 @@ class TestL0PerDimensionAtomicContracts(unittest.TestCase):
             )
             self.assertEqual(VanillaFixedChannelModelMC1(in_channels=4, out_dim=3).forward(x).shape, (3, 3))
             self.assertEqual(MaskedVariableChannelModelMC2(out_dim=3).forward(x, mask).shape, (3, 3))
-            out3 = HybridPhysicsNeuralModelMC3(out_dim=3).forward(x, mask, state)
-            self.assertEqual(out3.pred.shape, (3, 3))
-            out4 = CompositeOrVectorFieldModelMC4(mode="waveform_3d").forward(x, mask, state)
-            self.assertEqual(out4.pred.shape, (3, seq_len, 4))
+            self.assertEqual(HybridPhysicsNeuralModelMC3(out_dim=3).forward(x, mask, state).pred.shape, (3, 3))
+            self.assertEqual(CompositeOrVectorFieldModelMC4(mode="waveform_3d").forward(x, mask, state).pred.shape, (3, seq_len, 4))
 
     def test_l0_all_19_registered_losses_instantiated_and_finite(self) -> None:
-        # Regression guard for Components/loss.py uninstantiated MatchingLoss / Signal_mask_Loss bug!
         rng = np.random.default_rng(42)
         batch = {
             "x": rng.normal(size=(4, 32, 4)),
@@ -965,7 +930,7 @@ class TestL0PerDimensionAtomicContracts(unittest.TestCase):
             pred = (
                 rng.normal(size=(4, 32, 4))
                 if spec.required_rank == 3
-                else (rng.normal(size=(4, 1)) if spec.family in {'binary', 'regression'} else rng.normal(size=(4, 2)))
+                else (rng.normal(size=(4, 1)) if spec.family in {"binary", "regression"} else rng.normal(size=(4, 2)))
             )
             out = ModelOutput(pred=pred, features=rng.normal(size=(4, 8)))
             val = fn(out, batch)
@@ -1060,7 +1025,6 @@ class TestL1Negative5DPreflightRejectionMatrix(unittest.TestCase):
         p1 = PIPELINE_REGISTRY["Pipeline_01_Fault_Diagnosis"]
         p3 = PIPELINE_REGISTRY["Pipeline_03_Multitask_Pretraining_Finetuning"]
         p4 = PIPELINE_REGISTRY["Pipeline_04_Unified_Evaluation"]
-        pid = PIPELINE_REGISTRY["Pipeline_ID"]
 
         d_cls = DataSpec("D_Cls", "DG", "multiclass", available_states=frozenset({"fs_hz", "domain_id"}))
         d_var = DataSpec("D_CDDG", "CDDG", "multiclass", variable_channels=True, available_states=frozenset({"fs_hz"}))
@@ -1069,44 +1033,32 @@ class TestL1Negative5DPreflightRejectionMatrix(unittest.TestCase):
         m_c3 = ModelSpec("M_C3_Phys", "M-C3", accepts_variable_channels=True, required_states=frozenset({"fs_hz"}))
 
         neg_matrix: list[tuple[str, type[Exception], Callable[[], Any]]] = [
-            # N-01: Ghost state into **kwargs stateless model
             ("N-01", GhostStateError, lambda: preflight_validate_5d(
                 p1, d_cls, m_c1, TaskSpec("T", "multiclass", admitted_states=("fs_hz",)), LOSS_REGISTRY["CE"])),
-            # N-02: Missing model required_states
             ("N-02", MissingRequiredStateError, lambda: preflight_validate_5d(
                 p1, d_cls, m_c3, TaskSpec("T", "multiclass", admitted_states=()), LOSS_REGISTRY["CE"])),
-            # N-03: Blind DG domain_id protocol leak
             ("N-03", ProtocolLeakageError, lambda: preflight_validate_5d(
                 p1, d_cls, ModelSpec("M", "M-C3", optional_states=frozenset({"domain_id"})),
                 TaskSpec("BlindDG", "multiclass", admitted_states=("domain_id",), forbidden_states=frozenset({"domain_id"})),
                 LOSS_REGISTRY["CE"])),
-            # N-04: Supervision label / file_id smuggled into admitted_states
             ("N-04", ProtocolLeakageError, lambda: preflight_validate_5d(
                 p1, d_cls, ModelSpec("M", "M-C3", optional_states=frozenset({"file_id"})),
                 TaskSpec("LeakID", "multiclass", admitted_states=("file_id",)), LOSS_REGISTRY["CE"])),
-            # N-05: Fixed-channel model on padded variable-channel CDDG data
             ("N-05", VariableChannelMismatchError, lambda: preflight_validate_5d(
                 p1, d_var, m_c1, TaskSpec("T", "multiclass"), LOSS_REGISTRY["CE"])),
-            # N-06: Classification Task paired with Generative FlowMatching Loss
             ("N-06", EstimandMismatchError, lambda: preflight_validate_5d(
                 p1, d_cls, m_c1, TaskSpec("T", "multiclass"), LOSS_REGISTRY["FLOW_MATCHING"])),
-            # N-07: Feature-based regularizer/loss paired with logits-only model (provides_features=False)
             ("N-07", MissingOutputSlotError, lambda: preflight_validate_5d(
                 p1, d_cls, m_c1, TaskSpec("T", "multiclass", regularizers=("MMD",)), LOSS_REGISTRY["CE"])),
-            # N-08: Classification loss paired with mixed classification + regression metrics
             ("N-08", EstimandMismatchError, lambda: preflight_validate_5d(
                 p1, d_cls, m_c1, TaskSpec("T", "multiclass", metrics=("acc", "mae")), LOSS_REGISTRY["CE"])),
-            # N-09: 3D waveform reconstruction loss paired with 2D logits model
             ("N-09", MissingOutputSlotError, lambda: preflight_validate_5d(
                 p1, DataSpec("D_Wave", "SSL", "waveform_recon"), m_c1,
                 TaskSpec("T_Wave", "waveform_recon", metrics=("mse",)), LOSS_REGISTRY["SIGNAL_MASK_LOSS"])),
-            # N-10: Experimental Pipeline_03 invoked without --allow-experimental
             ("N-10", PipelineMaturityError, lambda: preflight_validate_5d(
                 p3, d_cls, m_c1, TaskSpec("T", "multiclass"), LOSS_REGISTRY["CE"], allow_experimental=False)),
-            # N-11: Retired Pipeline_04 / Pipeline_ID unconditionally blocked
             ("N-11", PipelineMaturityError, lambda: preflight_validate_5d(
                 p4, d_cls, m_c1, TaskSpec("T", "multiclass"), LOSS_REGISTRY["CE"], allow_experimental=True)),
-            # N-12: Fitting OptionalStateScaler on test split blocked for data leakage
             ("N-12", ProtocolLeakageError, lambda: OptionalStateScaler(("fs_hz",)).fit("test", {})),
         ]
 
@@ -1118,7 +1070,7 @@ class TestL1Negative5DPreflightRejectionMatrix(unittest.TestCase):
 
 
 class TestFormalInvariancePropositionsT1ToT6(unittest.TestCase):
-    """Formal invariance propositions T1 .. T6 from the PHMFactory paper specification."""
+    """Formal invariance propositions T1 .. T6 for leak-free modular execution."""
 
     def test_t1_label_file_id_and_unadmitted_state_perturbation_invariance(self) -> None:
         rng = np.random.default_rng(101)
@@ -1131,12 +1083,13 @@ class TestFormalInvariancePropositionsT1ToT6(unittest.TestCase):
         b2 = collate_canonical_blc(
             waves, np.array([3, 2, 1, 0]),
             [{"file_id": f"LEAK_CLASS_{99-i}", "dataset_id": "MFPT"} for i in range(4)],
-            [{"fs_hz": 12000.0, "load_nm": 99999.0} for _ in range(4)],  # huge perturbation on unadmitted load_nm
+            [{"fs_hz": 12000.0, "load_nm": 99999.0} for _ in range(4)],
         )
         model = HybridPhysicsNeuralModelMC3(out_dim=4)
-        out1 = dispatch_task_firewall(model, b1, admitted_states=("fs_hz",))
-        out2 = dispatch_task_firewall(model, b2, admitted_states=("fs_hz",))
-        np.testing.assert_array_equal(out1.pred, out2.pred)
+        np.testing.assert_array_equal(
+            dispatch_task_firewall(model, b1, admitted_states=("fs_hz",)).pred,
+            dispatch_task_firewall(model, b2, admitted_states=("fs_hz",)).pred,
+        )
 
     def test_t2_gather_encode_scatter_missing_row_gradient_orthogonality(self) -> None:
         enc = GatherEncodeScatterScalarEncoder(embed_dim=6, seed=55)
@@ -1159,11 +1112,7 @@ class TestFormalInvariancePropositionsT1ToT6(unittest.TestCase):
         s_b = StateBundle(2, scalars={"fs_hz": ScalarState(np.array([12000.0, 12000.0]), np.ones(2, dtype=bool)),
                                       "load_nm": ScalarState(np.array([500.0, 500.0]), np.ones(2, dtype=bool))})
         zero_film_model = HybridPhysicsNeuralModelMC3(out_dim=3, zero_init_film=True)
-        np.testing.assert_allclose(
-            zero_film_model.forward(x, mask, s_a).pred,
-            zero_film_model.forward(x, mask, s_b).pred,
-            atol=0.0,
-        )
+        np.testing.assert_allclose(zero_film_model.forward(x, mask, s_a).pred, zero_film_model.forward(x, mask, s_b).pred, atol=0.0)
 
     def test_t4_blc_variable_channel_padding_equivalence(self) -> None:
         rng = np.random.default_rng(88)
@@ -1183,8 +1132,6 @@ class TestFormalInvariancePropositionsT1ToT6(unittest.TestCase):
         }
         scaler.fit("train", tr)
         mean_before = scaler.stats["rpm_nominal"].mean.copy()
-
-        # Attach to extreme 100x outlier test batch: train stats MUST stay frozen & raw SI fs_hz untouched!
         te = {
             "fs_hz": ScalarState(np.array([25600.0, 51200.0]), np.array([True, True])),
             "rpm_nominal": ScalarState(np.array([180000.0, 240000.0]), np.array([True, True])),
